@@ -1,0 +1,3130 @@
+//! Ana `eframe::App` durum makinesi, Windows sistem tepsisi arka plan çalışması,
+//! gerçek SVG logo yönetimi, canlı WebView2 senkronizasyonu, modern sekmeli Ayarlar
+//! penceresi ve sıkı boşta-uyku (0 FPS) yöneticisi.
+
+use crate::backend::media_loader::{decode_data_uri, encode_rgba_to_png, MediaEvent, MediaLoader};
+use crate::backend::session::{
+    is_valid_model_label, sanitize_live_models, AppDirectories, AppSettings, ChatColumnWidth,
+    CookieVault, LiveModelOption, StreamRevealSpeed, SubscriptionTier, UserProfile,
+};
+use crate::backend::webview_bridge::{
+    BridgeCommand, BridgeEvent, BridgeStatus, UploadAttachmentPayload, WebViewBridge,
+};
+use crate::state::attachment::{
+    format_bytes, AttachmentId, AttachmentItem, AttachmentRegistry, AttachmentSource,
+    AttachmentState,
+};
+use crate::state::chat_state::ChatState;
+use crate::ui::chat_view::{render_chat_view, render_lightbox, ChatViewAction, LightboxState};
+use crate::ui::composer::{
+    render_composer, render_composer_popovers, render_drag_drop_overlay, ComposerAction,
+    ComposerUiState,
+};
+use crate::ui::luma_veil::{
+    init_gpu_pipeline, LumaVeilController, LumaVeilMode, WelcomeGlowController,
+};
+use crate::ui::markdown::{MarkdownAction, MarkdownRenderCache};
+use crate::ui::sidebar::{render_sidebar, SidebarAction, SidebarUiState};
+use crate::ui::theme::{
+    apply_theme, configure_fonts, icon_circle_button, load_gemini_logo_texture,
+    make_circular_avatar, paint_gemini_logo, paint_icon, rasterize_gemini_svg, Md3Colors,
+    Md3Typography, TextRole, ThemeMode, UiIcon,
+};
+use crate::utils::i18n::{
+    fmt_app_security_summary, fmt_cache_cleared, fmt_cache_history_summary, fmt_clear_error,
+    fmt_folder_open_error, fmt_font_scale, fmt_location_line, fmt_model_selected,
+    fmt_photos_added, fmt_plan_badge, fmt_purge_all_success, fmt_save_error,
+    fmt_thinking_level_selected, fmt_webview_offline, fmt_webview_unavailable_prompt,
+    hotkey_active_status, hotkey_conflict_message, hotkey_reserved_message, t, Lang,
+    LanguagePreference, TextKey,
+};
+use crate::utils::perf::{FrameActivity, FrameGovernor, RepaintMode, SpringValue, ViewTransition};
+use crate::utils::privacy::{is_safe_external_url, sanitize_filename, scrub};
+use crate::utils::tray::{
+    is_main_window_hidden_or_minimized, is_main_window_visible_and_focused,
+    is_windows_autostart_enabled, open_folder_in_explorer, restore_and_focus_main_window,
+    set_main_window_capture_protection, set_windows_autostart, GlobalHotkey,
+    HotkeyRegistrationStatus, HotkeyValidationError, SystemTrayHandle, TrayAction, TrayMenuLabels,
+    WindowIconGuard,
+};
+use base64::Engine;
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use egui::{
+    pos2, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Modifiers,
+    Order, Pos2, Rect, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+    ViewportCommand,
+};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+enum SettingsTab {
+    #[default]
+    Account,
+    Appearance,
+    System,
+    DataAndPerf,
+}
+
+impl SettingsTab {
+    fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Account => t(lang, TextKey::TabAccount),
+            Self::Appearance => t(lang, TextKey::TabAppearance),
+            Self::System => t(lang, TextKey::TabSystem),
+            Self::DataAndPerf => t(lang, TextKey::TabPrivacyData),
+        }
+    }
+
+    fn icon(self) -> UiIcon {
+        match self {
+            Self::Account => UiIcon::UserCircle,
+            Self::Appearance => UiIcon::ThemeSunMoon,
+            Self::System => UiIcon::SettingsGear,
+            Self::DataAndPerf => UiIcon::ClipboardImage,
+        }
+    }
+}
+
+struct ToastMessage {
+    text: String,
+    is_error: bool,
+    expires_at: Instant,
+}
+
+enum BackgroundUiResult {
+    PickedFiles(Vec<PathBuf>),
+    ClipboardImage { bytes: Vec<u8>, dimensions: [u32; 2] },
+    ClipboardEmpty,
+    SavedFile(Result<PathBuf, String>),
+}
+
+pub struct GeminiDesktopApp {
+    dirs: AppDirectories,
+    settings: AppSettings,
+    lang: Lang,
+    colors: Md3Colors,
+    typo: Md3Typography,
+    theme_dirty: bool,
+
+    // Resmi SVG dokusu, Win32 WM_SETICON görev çubuğu ikonu, sistem tepsisi & global kısayol
+    gemini_logo: Option<TextureHandle>,
+    window_icon_guard: WindowIconGuard,
+    icon_64_rgba: Vec<u8>,
+    icon_32_rgba: Vec<u8>,
+    tray: SystemTrayHandle,
+    allow_real_exit: bool,
+    hotkey_status: HotkeyRegistrationStatus,
+    hotkey_banner_dismissed: bool,
+    recording_hotkey: bool,
+    reserved_hotkey_warning: Option<String>,
+
+    // Asenkron çalışma zamanı, çerez kasası, WebView2 köprüsü ve medya motoru
+    rt: tokio::runtime::Runtime,
+    cookie_vault: CookieVault,
+    bridge: WebViewBridge,
+    bridge_status: BridgeStatus,
+    auth_window_visible: bool,
+    synced_cookie_count: usize,
+    media_loader: MediaLoader,
+
+    // Canlı kullanıcı profili & dinamik canlı model listesi
+    user_profile: Option<UserProfile>,
+    avatar_attachment_id: Option<AttachmentId>,
+    avatar_url_loaded: Option<String>,
+    avatar_texture: Option<TextureHandle>,
+    live_models: Vec<LiveModelOption>,
+    active_model_name: String,
+
+    // Sohbet & arayüz durumları
+    chat: ChatState,
+    attachments: AttachmentRegistry,
+    md_cache: MarkdownRenderCache,
+    lightbox: Option<LightboxState>,
+    sidebar_ui: SidebarUiState,
+    composer_ui: ComposerUiState,
+
+    // Sabit açık LumaVeil GPU shader, dithered mavi karşılama arka planı, Apple geçişi ve 0 FPS idle yöneticisi
+    has_wgpu_pipeline: bool,
+    luma_veil: LumaVeilController,
+    welcome_glow: WelcomeGlowController,
+    welcome_composer_center_y: f32,
+    view_transition: ViewTransition,
+    sidebar_spring: SpringValue,
+    composer_focused_or_hovered: bool,
+    frame_governor: FrameGovernor,
+
+    // Modern sekmeli Ayarlar modalı, gizlilik koruması & bildirimler
+    show_settings: bool,
+    settings_tab: SettingsTab,
+    capture_protection_applied: bool,
+    confirm_purge_data: bool,
+    cached_media_bytes: u64,
+    toast: Option<ToastMessage>,
+    bg_tx: Sender<BackgroundUiResult>,
+    bg_rx: Receiver<BackgroundUiResult>,
+}
+
+impl GeminiDesktopApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, dirs: AppDirectories) -> Self {
+        configure_fonts(&cc.egui_ctx);
+
+        let mut settings = AppSettings::load(&dirs.config_file);
+        settings.launch_at_startup = is_windows_autostart_enabled();
+        let lang = settings.language.resolve();
+
+        let (colors, typo) = apply_theme(
+            &cc.egui_ctx,
+            settings.theme,
+            settings.font_scale,
+            settings.high_contrast,
+        );
+        let has_wgpu_pipeline = init_gpu_pipeline(cc.wgpu_render_state.as_ref());
+
+        // Resmi SVG'den 4x supersampled pürüzsüz UI logosu + 64×64 / 32×32 Win32 pencere ve tepsi ikonları
+        let gemini_logo = load_gemini_logo_texture(&cc.egui_ctx);
+        let icon_64_rgba = match rasterize_gemini_svg(64) {
+            Some((_, unpremul)) => unpremul,
+            None => vec![0u8; 64 * 64 * 4],
+        };
+        let icon_32_rgba = match rasterize_gemini_svg(32) {
+            Some((_, unpremul)) => unpremul,
+            None => vec![0u8; 32 * 32 * 4],
+        };
+        let tray = SystemTrayHandle::start(
+            icon_64_rgba.clone(),
+            64,
+            64,
+            TrayMenuLabels::for_lang(lang),
+            settings.global_hotkey_enabled,
+            settings.global_hotkey.clone(),
+            cc.egui_ctx.clone(),
+        );
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("gemini-io")
+            .enable_all()
+            .build()
+            .expect("tokio çalışma zamanı başlatılamadı");
+
+        let cookie_vault = CookieVault::new();
+        let bridge = WebViewBridge::start(
+            dirs.webview2_profile.clone(),
+            cookie_vault.clone(),
+            cc.egui_ctx.clone(),
+        );
+
+        let media_loader = MediaLoader::new(
+            rt.handle().clone(),
+            cookie_vault.clone(),
+            bridge.command_sender(),
+            dirs.media_cache.clone(),
+            cc.egui_ctx.clone(),
+            settings.auto_native_media_fallback,
+        );
+
+        let mut chat = ChatState::new();
+        chat.load_local_history(
+            &dirs.history_file,
+            &dirs.legacy_plaintext_history_file,
+            !settings.disable_local_history_cache,
+        );
+
+        let initial_sidebar = if settings.sidebar_open {
+            settings.sidebar_width
+        } else {
+            0.0
+        };
+        let mut sidebar_spring = SpringValue::md3_emphasized(initial_sidebar);
+        sidebar_spring.snap(initial_sidebar);
+
+        let active_model_name = settings.selected_model_name.clone();
+        let cached_media_bytes = dirs.media_cache_bytes();
+        let (bg_tx, bg_rx) = unbounded();
+
+        Self {
+            dirs,
+            settings,
+            lang,
+            colors,
+            typo,
+            theme_dirty: false,
+            gemini_logo,
+            window_icon_guard: WindowIconGuard::new(),
+            icon_64_rgba,
+            icon_32_rgba,
+            tray,
+            allow_real_exit: false,
+            hotkey_status: HotkeyRegistrationStatus::Disabled,
+            hotkey_banner_dismissed: false,
+            recording_hotkey: false,
+            reserved_hotkey_warning: None,
+            rt,
+            cookie_vault,
+            bridge,
+            bridge_status: BridgeStatus::Starting,
+            auth_window_visible: false,
+            synced_cookie_count: 0,
+            media_loader,
+            user_profile: None,
+            avatar_attachment_id: None,
+            avatar_url_loaded: None,
+            avatar_texture: None,
+            live_models: Vec::new(),
+            active_model_name,
+            chat,
+            attachments: AttachmentRegistry::new(),
+            md_cache: MarkdownRenderCache::default(),
+            lightbox: None,
+            sidebar_ui: SidebarUiState::default(),
+            composer_ui: ComposerUiState::default(),
+            has_wgpu_pipeline,
+            luma_veil: LumaVeilController::new(),
+            welcome_glow: WelcomeGlowController::new(),
+            welcome_composer_center_y: 0.54,
+            view_transition: ViewTransition::settled(),
+            sidebar_spring,
+            composer_focused_or_hovered: false,
+            frame_governor: FrameGovernor::new(),
+            show_settings: false,
+            settings_tab: SettingsTab::Account,
+            capture_protection_applied: false,
+            confirm_purge_data: false,
+            cached_media_bytes,
+            toast: None,
+            bg_tx,
+            bg_rx,
+        }
+    }
+
+    fn show_toast(&mut self, text: impl Into<String>, is_error: bool) {
+        self.toast = Some(ToastMessage {
+            text: text.into(),
+            is_error,
+            expires_at: Instant::now() + Duration::from_secs(3),
+        });
+    }
+
+    fn save_settings(&self) {
+        let _ = self.settings.save(&self.dirs.config_file);
+    }
+
+    fn save_history(&self) {
+        self.chat.save_local_history(
+            &self.dirs.history_file,
+            &self.dirs.legacy_plaintext_history_file,
+            !self.settings.disable_local_history_cache,
+        );
+    }
+
+    fn capture_window_bounds(&mut self, ctx: &egui::Context) {
+        if !self.settings.remember_window_bounds {
+            return;
+        }
+        ctx.input(|i| {
+            let vp = i.viewport();
+            if let Some(inner) = vp.inner_rect {
+                if inner.width() >= 700.0 && inner.height() >= 480.0 {
+                    self.settings.window_size = [inner.width(), inner.height()];
+                }
+            }
+            if let Some(outer) = vp.outer_rect {
+                self.settings.window_pos = Some([outer.min.x, outer.min.y]);
+            }
+        });
+    }
+
+    /// Hem pencere görünürken hem de sistem tepsisinde gizliyken (`App::logic`) çalışarak
+    /// tepsi tıklamalarını ve kapatma (`X`) -> tepsiye küçültme akışını anında yönetir.
+    fn process_tray_and_close_policy(&mut self, ctx: &egui::Context) {
+        for action in self.tray.drain_actions() {
+            match action {
+                TrayAction::ShowWindow => {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    restore_and_focus_main_window();
+                }
+                TrayAction::NewChat => {
+                    self.chat.create_new_conversation();
+                    self.welcome_glow.restart();
+                    self.view_transition.restart();
+                    self.bridge.send(BridgeCommand::NewChat);
+                    self.show_settings = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    restore_and_focus_main_window();
+                }
+                TrayAction::OpenSettings => {
+                    self.show_settings = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    restore_and_focus_main_window();
+                }
+                TrayAction::QuitCompletely => {
+                    self.capture_window_bounds(ctx);
+                    self.save_settings();
+                    self.allow_real_exit = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                TrayAction::GlobalHotkeyPressed => {
+                    if is_main_window_visible_and_focused() && self.settings.global_hotkey_toggle_hide
+                    {
+                        if self.settings.minimize_to_tray {
+                            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                        } else {
+                            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                        }
+                    } else {
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                        restore_and_focus_main_window();
+                        self.composer_ui.request_focus = true;
+                    }
+                }
+                TrayAction::HotkeyStatusChanged(status) => {
+                    let is_conflict = matches!(status, HotkeyRegistrationStatus::Conflict { .. });
+                    let is_reserved = matches!(status, HotkeyRegistrationStatus::Reserved(_));
+                    if let HotkeyRegistrationStatus::Conflict { ref hotkey, .. } = status {
+                        self.hotkey_banner_dismissed = false;
+                        self.reserved_hotkey_warning = None;
+                        // Pencere tepside gizli veya simge durumundaysa sistem tepsisi balon bildirimi de göster
+                        if is_main_window_hidden_or_minimized() {
+                            self.tray.show_balloon_notification(
+                                t(self.lang, TextKey::HotkeyConflictTitle).to_owned(),
+                                hotkey_conflict_message(self.lang, &hotkey.display_label()),
+                                true,
+                            );
+                        }
+                    } else if let HotkeyRegistrationStatus::Reserved(ref hotkey) = status {
+                        self.hotkey_banner_dismissed = false;
+                        self.reserved_hotkey_warning = Some(hotkey.display_label());
+                    } else if !is_conflict && !is_reserved {
+                        self.reserved_hotkey_warning = None;
+                    }
+                    self.hotkey_status = status;
+                }
+            }
+        }
+
+        // Pencere kapatma (X) basıldığında: Ayar açıksa kapanmak yerine sistem tepsisine gizle
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.capture_window_bounds(ctx);
+            self.save_settings();
+
+            if !self.allow_real_exit && self.settings.minimize_to_tray {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
+        }
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.settings.sidebar_open = !self.settings.sidebar_open;
+        let target = if self.settings.sidebar_open {
+            self.settings.sidebar_width
+        } else {
+            0.0
+        };
+        self.sidebar_spring.set_target(target);
+        self.save_settings();
+    }
+
+    fn enqueue_profile_avatar(&mut self, url: String) {
+        if self.avatar_url_loaded.as_deref() == Some(url.as_str()) {
+            return;
+        }
+        self.avatar_url_loaded = Some(url.clone());
+        let id = AttachmentId::next();
+        self.avatar_attachment_id = Some(id);
+        let source = AttachmentSource::RemoteUrl { url };
+        self.attachments.insert(AttachmentItem::new(
+            id,
+            "google-avatar.png",
+            source.clone(),
+            Some([128, 128]),
+            None,
+        ));
+        self.media_loader.enqueue(id, source);
+    }
+
+    fn attach_local_files(&mut self, paths: Vec<PathBuf>) {
+        let mut added = 0usize;
+        for path in paths {
+            if !is_supported_image_path(&path) {
+                continue;
+            }
+            let raw_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "fotograf.png".to_owned());
+            let display_name = sanitize_filename(&raw_name, "fotograf.png");
+            let id = AttachmentId::next();
+            let source = AttachmentSource::LocalFile { path };
+            self.attachments.insert(AttachmentItem::new(
+                id,
+                display_name,
+                source.clone(),
+                None,
+                None,
+            ));
+            self.chat.composer_attachments.push(id);
+            self.media_loader.enqueue(id, source);
+            added += 1;
+        }
+        if added > 0 {
+            self.show_toast(fmt_photos_added(self.lang, added), false);
+        }
+    }
+
+    fn spawn_file_picker(&self, ctx: &egui::Context) {
+        let tx = self.bg_tx.clone();
+        let ctx = ctx.clone();
+        let title = t(self.lang, TextKey::FileDialogAttachTitle).to_owned();
+        let filter = t(self.lang, TextKey::FileDialogImagesFilter).to_owned();
+        std::thread::spawn(move || {
+            let files = rfd::FileDialog::new()
+                .set_title(&title)
+                .add_filter(
+                    &filter,
+                    &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico"],
+                )
+                .pick_files();
+            if let Some(paths) = files {
+                let _ = tx.send(BackgroundUiResult::PickedFiles(paths));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn spawn_clipboard_image_paste(&self, ctx: &egui::Context, silent_if_empty: bool) {
+        let tx = self.bg_tx.clone();
+        let ctx = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let Ok(mut cb) = arboard::Clipboard::new() else {
+                if !silent_if_empty {
+                    let _ = tx.send(BackgroundUiResult::ClipboardEmpty);
+                    ctx.request_repaint();
+                }
+                return;
+            };
+            match cb.get_image() {
+                Ok(img) if img.width > 0 && img.height > 0 => {
+                    if let Ok(png_bytes) =
+                        encode_rgba_to_png(img.width, img.height, img.bytes.as_ref())
+                    {
+                        let _ = tx.send(BackgroundUiResult::ClipboardImage {
+                            bytes: png_bytes,
+                            dimensions: [img.width as u32, img.height as u32],
+                        });
+                        ctx.request_repaint();
+                    }
+                }
+                _ => {
+                    if !silent_if_empty {
+                        let _ = tx.send(BackgroundUiResult::ClipboardEmpty);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_save_attachment(&self, att_id: AttachmentId, ctx: &egui::Context) {
+        let Some(item) = self.attachments.get(att_id) else {
+            return;
+        };
+        let AttachmentState::Ready { raw_bytes, .. } = &item.state else {
+            return;
+        };
+        let bytes = raw_bytes.clone();
+        let fallback_name = format!("gemini-gorsel-{}.png", att_id.0);
+        let default_name = sanitize_filename(&item.display_name, &fallback_name);
+        let tx = self.bg_tx.clone();
+        let ctx = ctx.clone();
+        let dialog_title = t(self.lang, TextKey::FileDialogSaveTitle).to_owned();
+
+        std::thread::spawn(move || {
+            let dest = rfd::FileDialog::new()
+                .set_title(&dialog_title)
+                .set_file_name(&default_name)
+                .save_file();
+            if let Some(path) = dest {
+                let res = std::fs::write(&path, &bytes)
+                    .map(|_| path)
+                    .map_err(|e| scrub(&e.to_string()));
+                let _ = tx.send(BackgroundUiResult::SavedFile(res));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn copy_attachment_image(&mut self, att_id: AttachmentId) {
+        let Some(item) = self.attachments.get(att_id) else {
+            return;
+        };
+        let AttachmentState::Ready { raw_bytes, .. } = &item.state else {
+            return;
+        };
+        let bytes = raw_bytes.clone();
+        match image::load_from_memory(&bytes) {
+            Ok(dyn_img) => {
+                let rgba = dyn_img.to_rgba8();
+                let img_data = arboard::ImageData {
+                    width: rgba.width() as usize,
+                    height: rgba.height() as usize,
+                    bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+                };
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if cb.set_image(img_data).is_ok() {
+                        self.show_toast(t(self.lang, TextKey::ToastImageCopied), false);
+                        return;
+                    }
+                }
+                self.show_toast(t(self.lang, TextKey::ToastClipboardError), true);
+            }
+            Err(_) => {
+                self.show_toast(t(self.lang, TextKey::ToastImageConvertError), true);
+            }
+        }
+    }
+
+    fn copy_text_to_clipboard(&mut self, ctx: &egui::Context, text: String, toast_msg: &str) {
+        ctx.copy_text(text.clone());
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(text);
+        }
+        self.show_toast(toast_msg, false);
+    }
+
+    fn attach_incoming_images(&mut self, message_id: &str, images: Vec<(String, String)>) {
+        for (alt, url) in images {
+            if url.trim().is_empty() {
+                continue;
+            }
+            if let Some(existing_id) = self.attachments.find_by_url(&url) {
+                self.chat.attach_image_to_message(message_id, existing_id);
+                continue;
+            }
+
+            let id = AttachmentId::next();
+            let display_name = format!("gemini-gorsel-{}.png", id.0);
+            let _ = alt; // Uzun prompt/alt-text metinleri görsel katmanına basılmaz
+
+            let source = if let Some((mime, bytes)) = decode_data_uri(&url) {
+                AttachmentSource::DataUri { bytes, mime }
+            } else {
+                AttachmentSource::RemoteUrl { url }
+            };
+
+            self.attachments.insert(AttachmentItem::new(
+                id,
+                display_name,
+                source.clone(),
+                None,
+                None,
+            ));
+            self.chat.attach_image_to_message(message_id, id);
+            self.media_loader.enqueue(id, source);
+        }
+    }
+
+    fn submit_prompt(&mut self, override_prompt: Option<String>) {
+        let prompt = match override_prompt {
+            Some(p) => p,
+            None => std::mem::take(&mut self.chat.composer_text),
+        };
+        let trimmed = prompt.trim().to_owned();
+
+        let mut send_ids = Vec::new();
+        let mut keep_ids = Vec::new();
+        for id in self.chat.composer_attachments.drain(..) {
+            if self
+                .attachments
+                .get(id)
+                .map(|a| a.is_ready())
+                .unwrap_or(false)
+            {
+                send_ids.push(id);
+            } else {
+                keep_ids.push(id);
+            }
+        }
+        self.chat.composer_attachments = keep_ids;
+
+        if trimmed.is_empty() && send_ids.is_empty() {
+            return;
+        }
+
+        let mut upload_payloads = Vec::with_capacity(send_ids.len());
+        for &id in &send_ids {
+            if let Some(item) = self.attachments.get(id) {
+                if let AttachmentState::Ready {
+                    raw_bytes,
+                    mime_type,
+                    ..
+                } = &item.state
+                {
+                    upload_payloads.push(UploadAttachmentPayload {
+                        filename: sanitize_filename(&item.display_name, "fotograf.png"),
+                        mime_type: mime_type.clone(),
+                        base64_data: base64::engine::general_purpose::STANDARD.encode(raw_bytes),
+                    });
+                }
+            }
+        }
+
+        let started = self.chat.begin_user_turn(trimmed.clone(), send_ids);
+        if started.is_new_chat {
+            self.view_transition.restart();
+        }
+
+        match &self.bridge_status {
+            BridgeStatus::Authenticated => {
+                self.bridge.send(BridgeCommand::SendPrompt {
+                    turn_id: started.turn_id,
+                    is_new_chat: started.is_new_chat,
+                    expected_remote_id: started.expected_remote_id,
+                    prompt: trimmed,
+                    attachments: upload_payloads,
+                });
+            }
+            BridgeStatus::AuthRequired => {
+                self.bridge.send(BridgeCommand::SetAuthWindowVisible(true));
+                self.chat.fail_active_stream(
+                    started.turn_id,
+                    t(self.lang, TextKey::PromptAuthRequiredMsg).to_owned(),
+                );
+            }
+            BridgeStatus::Starting | BridgeStatus::Connecting => {
+                self.bridge.send(BridgeCommand::SendPrompt {
+                    turn_id: started.turn_id,
+                    is_new_chat: started.is_new_chat,
+                    expected_remote_id: started.expected_remote_id,
+                    prompt: trimmed,
+                    attachments: upload_payloads,
+                });
+            }
+            BridgeStatus::Unavailable(reason) => {
+                self.chat.fail_active_stream(
+                    started.turn_id,
+                    fmt_webview_unavailable_prompt(self.lang, reason),
+                );
+            }
+        }
+    }
+
+    fn drain_all_background_events(&mut self, ctx: &egui::Context) {
+        for evt in self.bridge.drain_events() {
+            match evt {
+                BridgeEvent::StatusChanged(status) => {
+                    let prev = std::mem::replace(&mut self.bridge_status, status.clone());
+                    if prev != status {
+                        match &status {
+                            BridgeStatus::Authenticated => {
+                                self.bridge.send(BridgeCommand::SyncAll);
+                            }
+                            BridgeStatus::AuthRequired => {
+                                self.show_toast(t(self.lang, TextKey::ToastAuthRequired), false);
+                            }
+                            BridgeStatus::Unavailable(err) => {
+                                self.show_toast(fmt_webview_offline(self.lang, err), true);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                BridgeEvent::AuthWindowVisibilityChanged(vis) => {
+                    self.auth_window_visible = vis;
+                }
+                BridgeEvent::StreamStarted { .. } => {}
+                BridgeEvent::ConversationBound {
+                    turn_id,
+                    remote_id,
+                    title,
+                } => {
+                    if self
+                        .chat
+                        .reconcile_turn_remote(turn_id, &remote_id, title.as_deref())
+                    {
+                        self.save_history();
+                    }
+                }
+                BridgeEvent::StreamSnapshot {
+                    turn_id,
+                    markdown,
+                    image_urls,
+                    remote_id,
+                    remote_title,
+                } => {
+                    if let Some(rid) = remote_id {
+                        self.chat
+                            .reconcile_turn_remote(turn_id, &rid, remote_title.as_deref());
+                    }
+                    if let Some((msg_id, update)) =
+                        self.chat.apply_stream_snapshot(turn_id, &markdown)
+                    {
+                        let mut combined_imgs = update.new_images;
+                        combined_imgs.extend(image_urls);
+                        if !combined_imgs.is_empty() {
+                            self.attach_incoming_images(&msg_id, combined_imgs);
+                        }
+                    }
+                }
+                BridgeEvent::StreamCompleted {
+                    turn_id,
+                    final_markdown,
+                    image_urls,
+                    remote_id,
+                    remote_title,
+                } => {
+                    if let Some(rid) = remote_id {
+                        self.chat
+                            .reconcile_turn_remote(turn_id, &rid, remote_title.as_deref());
+                    }
+                    if let Some((msg_id, update)) = self
+                        .chat
+                        .complete_active_stream(turn_id, final_markdown.as_deref())
+                    {
+                        let mut combined_imgs = update.new_images;
+                        combined_imgs.extend(image_urls);
+                        if !combined_imgs.is_empty() {
+                            self.attach_incoming_images(&msg_id, combined_imgs);
+                        }
+                        self.save_history();
+                    }
+                }
+                BridgeEvent::StreamError { turn_id, reason } => {
+                    self.chat.fail_active_stream(turn_id, reason);
+                }
+                BridgeEvent::ConversationsSynced(items) => {
+                    self.chat.merge_remote_conversations(items);
+                    self.save_history();
+                }
+                BridgeEvent::ConversationLoaded {
+                    request_id,
+                    remote_id,
+                    title,
+                    turns,
+                } => {
+                    if let Some(outcome) =
+                        self.chat
+                            .accept_loaded_conversation(request_id, &remote_id, title, turns)
+                    {
+                        for (msg_id, urls) in outcome.pending_images {
+                            self.attach_incoming_images(&msg_id, urls);
+                        }
+                        if outcome.had_loading_screen {
+                            self.view_transition.restart();
+                        }
+                        self.save_history();
+                    }
+                }
+                BridgeEvent::ConversationLoadFailed {
+                    request_id,
+                    remote_id,
+                    reason,
+                } => {
+                    if let Some((new_req_id, rid, force_navigate)) =
+                        self.chat.handle_load_failed(request_id, &remote_id, &reason)
+                    {
+                        self.bridge.send(BridgeCommand::SelectConversation {
+                            request_id: new_req_id,
+                            remote_id: rid,
+                            force_navigate,
+                        });
+                    }
+                }
+                BridgeEvent::ProfileSynced(profile) => {
+                    let avatar_url = profile.avatar_url.clone();
+                    self.user_profile = Some(profile);
+                    if let Some(url) = avatar_url {
+                        self.enqueue_profile_avatar(url);
+                    }
+                }
+                BridgeEvent::ModelsSynced {
+                    active_model,
+                    models,
+                } => {
+                    let clean_models = sanitize_live_models(models);
+                    // Bağlam menüsü (Paylaş/Sabitle/Sil vb.) sızdıysa mevcut geçerli model listesini koru!
+                    if clean_models.is_empty() {
+                        continue;
+                    }
+                    self.live_models = clean_models;
+                    if is_valid_model_label(&active_model) {
+                        self.active_model_name = active_model.clone();
+                        self.settings.selected_model_name = active_model;
+                        self.save_settings();
+                    }
+                }
+                BridgeEvent::MediaFetchSuccess {
+                    request_id,
+                    bytes,
+                    mime_type,
+                } => {
+                    self.media_loader
+                        .resolve_webview_fetch_ok(request_id, bytes, mime_type);
+                }
+                BridgeEvent::MediaFetchFailed { request_id, reason } => {
+                    self.media_loader
+                        .resolve_webview_fetch_err(request_id, reason);
+                }
+                BridgeEvent::CookiesSynced { count } => {
+                    self.synced_cookie_count = count;
+                }
+                BridgeEvent::SignedOut => {
+                    // Tam çıkış temizliği: RAM çerez kasası (zeroize), bellek içi sohbetler,
+                    // diskteki şifreli geçmiş, medya önbelleği ve hata günlükleri temizlenir.
+                    self.cookie_vault.clear();
+                    self.chat.clear_all_conversations();
+                    self.attachments = AttachmentRegistry::new();
+                    let _ = self.dirs.purge_all_local_data();
+                    self.cached_media_bytes = 0;
+                    self.user_profile = None;
+                    self.avatar_texture = None;
+                    self.avatar_url_loaded = None;
+                    self.avatar_attachment_id = None;
+                    self.live_models.clear();
+                    self.active_model_name.clear();
+                    self.synced_cookie_count = 0;
+                    self.show_toast(t(self.lang, TextKey::ToastSignedOutCleaned), false);
+                }
+            }
+        }
+
+        for evt in self.media_loader.drain_events() {
+            match evt {
+                MediaEvent::KnownDimensions { id, dimensions } => {
+                    self.attachments.set_known_dimensions(id, dimensions);
+                }
+                MediaEvent::StageUpdate {
+                    id,
+                    attempt,
+                    max_attempts,
+                    stage,
+                    progress,
+                } => {
+                    self.attachments
+                        .mark_loading(id, attempt, max_attempts, stage, progress);
+                }
+                MediaEvent::Decoded {
+                    id,
+                    color_image,
+                    dimensions,
+                    origin,
+                    mime_type,
+                    raw_bytes,
+                } => {
+                    if self.avatar_attachment_id == Some(id) {
+                        let circular = make_circular_avatar(&color_image);
+                        let avatar_handle = ctx.load_texture(
+                            "google_user_avatar_circular",
+                            circular,
+                            TextureOptions::LINEAR,
+                        );
+                        self.avatar_texture = Some(avatar_handle);
+                        self.attachments.remove(id);
+                    } else {
+                        let tex_name = format!("gemini_photo_{}", id.0);
+                        let handle =
+                            ctx.load_texture(tex_name, color_image, TextureOptions::LINEAR);
+                        self.attachments.mark_ready(
+                            id,
+                            handle,
+                            dimensions,
+                            origin,
+                            mime_type,
+                            raw_bytes,
+                        );
+                    }
+                    self.cached_media_bytes = self.dirs.media_cache_bytes();
+                }
+                MediaEvent::Failed {
+                    id,
+                    reason,
+                    attempts_made,
+                    can_retry,
+                } => {
+                    if self.avatar_attachment_id == Some(id) {
+                        self.attachments.remove(id);
+                    } else {
+                        self.attachments
+                            .mark_failed(id, reason, attempts_made, can_retry);
+                    }
+                }
+            }
+        }
+
+        while let Ok(res) = self.bg_rx.try_recv() {
+            match res {
+                BackgroundUiResult::PickedFiles(paths) => {
+                    self.attach_local_files(paths);
+                }
+                BackgroundUiResult::ClipboardImage { bytes, dimensions } => {
+                    let id = AttachmentId::next();
+                    let name = format!("pano-{}.png", id.0);
+                    let source = AttachmentSource::ClipboardBytes {
+                        bytes,
+                        mime: "image/png".to_owned(),
+                    };
+                    self.attachments.insert(AttachmentItem::new(
+                        id,
+                        name,
+                        source.clone(),
+                        Some(dimensions),
+                        None,
+                    ));
+                    self.chat.composer_attachments.push(id);
+                    self.media_loader.enqueue(id, source);
+                    self.show_toast(t(self.lang, TextKey::ToastClipboardPasted), false);
+                }
+                BackgroundUiResult::ClipboardEmpty => {
+                    self.show_toast(t(self.lang, TextKey::ToastClipboardEmpty), false);
+                }
+                BackgroundUiResult::SavedFile(Ok(_)) => {
+                    self.show_toast(t(self.lang, TextKey::ToastSavedToDisk), false);
+                }
+                BackgroundUiResult::SavedFile(Err(err)) => {
+                    self.show_toast(fmt_save_error(self.lang, &err), true);
+                }
+            }
+        }
+    }
+
+    fn handle_global_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
+        if self.lightbox.is_some() || self.recording_hotkey {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
+            self.toggle_sidebar();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
+            self.chat.create_new_conversation();
+            self.welcome_glow.restart();
+            self.view_transition.restart();
+            self.bridge.send(BridgeCommand::NewChat);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
+            self.show_settings = !self.show_settings;
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::V)) {
+            self.spawn_clipboard_image_paste(ctx, true);
+        }
+
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if !dropped.is_empty() {
+            let paths: Vec<PathBuf> = dropped
+                .into_iter()
+                .map(|file| file.path().to_path_buf())
+                .collect();
+            if !paths.is_empty() {
+                self.attach_local_files(paths);
+            }
+        }
+    }
+
+    fn render_minimal_top_bar(&mut self, ui: &mut egui::Ui, is_welcome_view: bool) {
+        let bar_rect = ui.max_rect();
+
+        if self.luma_veil.is_awake() {
+            let ribbon_rect = Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width(), 12.0));
+            self.luma_veil.paint(
+                ui,
+                ribbon_rect,
+                LumaVeilMode::HeaderRibbon,
+                0.0,
+                self.settings.theme,
+                &self.colors,
+                self.has_wgpu_pipeline,
+            );
+        }
+
+        Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if !self.settings.sidebar_open {
+                        if icon_circle_button(
+                            ui,
+                            UiIcon::SideNav,
+                            36.0,
+                            self.colors.on_surface_muted,
+                            self.colors.surface_container_high,
+                            None,
+                            t(self.lang, TextKey::OpenSidebarTooltip),
+                        )
+                        .clicked()
+                        {
+                            self.toggle_sidebar();
+                        }
+                        ui.add_space(4.0);
+                        let (lr, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                        paint_gemini_logo(ui.painter(), lr.center(), 20.0, self.gemini_logo.as_ref());
+                        ui.add_space(2.0);
+                        ui.label(
+                            self.typo
+                                .text_medium(TextRole::Title, "Gemini", self.colors.on_surface),
+                        );
+                    } else if !is_welcome_view {
+                        let title = self.chat.active_conversation().summary.title.clone();
+                        ui.label(self.typo.text(
+                            TextRole::BodyMedium,
+                            title,
+                            self.colors.on_surface_variant,
+                        ));
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_circle_button(
+                            ui,
+                            UiIcon::NewChat,
+                            36.0,
+                            self.colors.on_surface_muted,
+                            self.colors.surface_container_high,
+                            None,
+                            t(self.lang, TextKey::NewChatTooltip),
+                        )
+                        .clicked()
+                        {
+                            self.chat.create_new_conversation();
+                            self.welcome_glow.restart();
+                            self.view_transition.restart();
+                            self.bridge.send(BridgeCommand::NewChat);
+                        }
+
+                        if self.settings.show_perf_badge {
+                            let label = match self.frame_governor.mode() {
+                                RepaintMode::IdleSleep => {
+                                    t(self.lang, TextKey::PerfIdleSleep).to_owned()
+                                }
+                                RepaintMode::LowPowerTick(_) => {
+                                    t(self.lang, TextKey::PerfLowPower).to_owned()
+                                }
+                                RepaintMode::HighRefresh => {
+                                    format!(
+                                        "{:.0} FPS · {:.1} ms",
+                                        self.frame_governor.fps(),
+                                        self.frame_governor.ema_frame_ms()
+                                    )
+                                }
+                            };
+                            Frame::new()
+                                .fill(self.colors.surface_container)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::symmetric(10, 4))
+                                .show(ui, |ui| {
+                                    ui.label(self.typo.text(
+                                        TextRole::LabelSmall,
+                                        label,
+                                        self.colors.on_surface_muted,
+                                    ));
+                                });
+                        }
+                    });
+                });
+            });
+    }
+
+    /// Modern, kesin iki sütunlu ve kırpılmış (`clip_rect`) sekmeli Ayarlar modalı.
+    /// Sol navigasyon (~220 px) ve sağ içerik sütunu dıştan `horizontal` sarmadan
+    /// birbirinden tamamen bağımsız `Layout::top_down(Align::Min)` alt-dikdörtgenlerinde çizilir.
+    fn render_modern_settings_modal(&mut self, ctx: &egui::Context) {
+        if !self.recording_hotkey && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.show_settings = false;
+            self.confirm_purge_data = false;
+            return;
+        }
+
+        // Özel kısayol kaydı aktifken tuş kombinasyonunu yakala ve Windows rezerve korumasından geçir
+        if self.recording_hotkey {
+            let captured: Option<(egui::Modifiers, Key)> = ctx.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = ev
+                    {
+                        return Some((*modifiers, *key));
+                    }
+                }
+                None
+            });
+            if let Some((mods, key)) = captured {
+                if key == Key::Escape && !mods.alt && !mods.ctrl && !mods.shift && !mods.mac_cmd {
+                    self.recording_hotkey = false;
+                } else if let Some(candidate) = GlobalHotkey::from_egui_key(mods, key) {
+                    match candidate.validate() {
+                        Ok(()) => {
+                            self.settings.global_hotkey = candidate.clone();
+                            self.settings.global_hotkey_enabled = true;
+                            self.reserved_hotkey_warning = None;
+                            self.recording_hotkey = false;
+                            self.save_settings();
+                            self.tray.apply_hotkey(true, candidate);
+                        }
+                        Err(HotkeyValidationError::WindowsReserved(label)) => {
+                            self.recording_hotkey = false;
+                            self.reserved_hotkey_warning = Some(label.clone());
+                            self.hotkey_banner_dismissed = false;
+                            self.show_toast(hotkey_reserved_message(self.lang, &label), true);
+                        }
+                        Err(HotkeyValidationError::MissingModifier) => {
+                            self.show_toast(
+                                t(self.lang, TextKey::GlobalHotkeyNeedModifier),
+                                true,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let screen = ctx.content_rect();
+        let modal_w = (screen.width() - 48.0)
+            .clamp(500.0, 780.0)
+            .min((screen.width() - 16.0).max(320.0));
+        let modal_h = (screen.height() - 48.0)
+            .clamp(400.0, 560.0)
+            .min((screen.height() - 16.0).max(280.0));
+        let modal_rect = Rect::from_center_size(screen.center(), Vec2::new(modal_w, modal_h));
+
+        let nav_w = 224.0_f32.min(modal_w * 0.34);
+        let nav_rect = Rect::from_min_max(
+            modal_rect.min,
+            pos2(modal_rect.left() + nav_w, modal_rect.bottom()),
+        );
+        let right_rect = Rect::from_min_max(
+            pos2(modal_rect.left() + nav_w, modal_rect.top()),
+            modal_rect.max,
+        );
+        let header_h = 60.0;
+        let header_rect = Rect::from_min_max(
+            right_rect.min,
+            pos2(right_rect.right(), right_rect.top() + header_h),
+        );
+        let body_rect = Rect::from_min_max(
+            pos2(right_rect.left(), right_rect.top() + header_h),
+            right_rect.max,
+        );
+
+        let mut close_requested = false;
+        let mut settings_changed = false;
+        let mut toast_to_show: Option<(String, bool)> = None;
+
+        egui::Area::new(egui::Id::unique("gemini_modern_settings_modal"))
+            .order(Order::Foreground)
+            .interactable(true)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(screen.size());
+                ui.set_max_size(screen.size());
+
+                // 1. Tam ekran koyu yarı-saydam perde + tıklama bariyeri
+                ui.painter()
+                    .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(8, 9, 12, 175));
+                let bg_resp = ui.interact(
+                    screen,
+                    egui::Id::unique("settings_modal_backdrop"),
+                    Sense::click(),
+                );
+                if bg_resp.clicked() {
+                    if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                        if !modal_rect.contains(p) {
+                            close_requested = true;
+                        }
+                    }
+                }
+
+                // 2. Modal dış gölgesi, ana yüzey, sol navigasyon paneli ve ayırıcı çizgiler
+                let shadow = egui::Shadow {
+                    offset: [0, 14],
+                    blur: 40,
+                    spread: 2,
+                    color: Color32::from_black_alpha(175),
+                };
+                ui.painter()
+                    .add(shadow.as_shape(modal_rect, CornerRadius::same(22)));
+                ui.painter().rect_filled(
+                    modal_rect,
+                    CornerRadius::same(22),
+                    self.colors.surface_container,
+                );
+                ui.painter().rect_filled(
+                    nav_rect,
+                    CornerRadius {
+                        nw: 22,
+                        ne: 0,
+                        sw: 22,
+                        se: 0,
+                    },
+                    self.colors.surface,
+                );
+                ui.painter().line_segment(
+                    [pos2(nav_rect.right(), modal_rect.top()), pos2(nav_rect.right(), modal_rect.bottom())],
+                    Stroke::new(1.0, self.colors.outline_variant),
+                );
+                ui.painter().line_segment(
+                    [pos2(right_rect.left(), header_rect.bottom()), pos2(right_rect.right(), header_rect.bottom())],
+                    Stroke::new(1.0, self.colors.outline_variant),
+                );
+                ui.painter().rect_stroke(
+                    modal_rect,
+                    CornerRadius::same(22),
+                    Stroke::new(1.0, self.colors.outline_variant),
+                    egui::StrokeKind::Inside,
+                );
+
+                // Modal gövdesinin arka plan tıklamalarını yutması için bariyer
+                let _ = ui.interact(
+                    modal_rect,
+                    egui::Id::unique("settings_modal_card_barrier"),
+                    Sense::click(),
+                );
+
+                // 3. SOL NAVİGASYON SÜTUNU (kesin dikey Layout::top_down + clip_rect)
+                let nav_inner = nav_rect.shrink2(Vec2::new(14.0, 18.0));
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(nav_inner)
+                        .layout(Layout::top_down(Align::Min)),
+                    |ui| {
+                        ui.set_clip_rect(nav_rect);
+                        ui.set_width(nav_inner.width());
+
+                        // Üst başlık: SVG Gemini logosu + "Ayarlar"
+                        ui.horizontal(|ui| {
+                            ui.add_space(4.0);
+                            let (lr, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                            paint_gemini_logo(
+                                ui.painter(),
+                                lr.center(),
+                                21.0,
+                                self.gemini_logo.as_ref(),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(self.typo.text(
+                                TextRole::Title,
+                                t(self.lang, TextKey::SettingsTitle),
+                                self.colors.on_surface,
+                            ));
+                        });
+
+                        ui.add_space(20.0);
+
+                        for tab in [
+                            SettingsTab::Account,
+                            SettingsTab::Appearance,
+                            SettingsTab::System,
+                            SettingsTab::DataAndPerf,
+                        ] {
+                            let active = self.settings_tab == tab;
+                            let (r, resp) = ui.allocate_exact_size(
+                                Vec2::new(nav_inner.width(), 40.0),
+                                Sense::click(),
+                            );
+                            let bg = if active {
+                                self.colors.surface_container_high
+                            } else if resp.hovered() {
+                                Color32::from_rgba_unmultiplied(
+                                    self.colors.surface_container_high.r(),
+                                    self.colors.surface_container_high.g(),
+                                    self.colors.surface_container_high.b(),
+                                    145,
+                                )
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            if bg != Color32::TRANSPARENT {
+                                ui.painter().rect_filled(r, CornerRadius::same(14), bg);
+                            }
+                            paint_icon(
+                                ui.painter(),
+                                pos2(r.left() + 18.0, r.center().y),
+                                16.0,
+                                tab.icon(),
+                                if active {
+                                    self.colors.primary
+                                } else {
+                                    self.colors.on_surface_variant
+                                },
+                            );
+                            ui.painter().text(
+                                pos2(r.left() + 38.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                tab.label(self.lang),
+                                self.typo.font_id_medium(TextRole::BodyMedium),
+                                if active {
+                                    self.colors.on_surface
+                                } else {
+                                    self.colors.on_surface_variant
+                                },
+                            );
+                            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                self.settings_tab = tab;
+                                self.confirm_purge_data = false;
+                                self.recording_hotkey = false;
+                            }
+                            ui.add_space(6.0);
+                        }
+                    },
+                );
+
+                // 4. SAĞ ÜST BAŞLIK ŞERİDİ (aktif sekme başlığı solda + × kapatma en sağda)
+                let header_inner = header_rect.shrink2(Vec2::new(24.0, 0.0));
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(header_inner)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(header_rect);
+                        ui.label(self.typo.text(
+                            TextRole::Headline,
+                            self.settings_tab.label(self.lang),
+                            self.colors.on_surface,
+                        ));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon_circle_button(
+                                ui,
+                                UiIcon::Close,
+                                34.0,
+                                self.colors.on_surface_muted,
+                                self.colors.surface_container_high,
+                                None,
+                                t(self.lang, TextKey::CloseEscTooltip),
+                            )
+                            .clicked()
+                            {
+                                close_requested = true;
+                            }
+                        });
+                    },
+                );
+
+                // 5. SAĞ İÇERİK SÜTUNU (bağımsız dikey Layout::top_down + ScrollArea + clip_rect)
+                let body_inner = Rect::from_min_max(
+                    pos2(body_rect.left() + 24.0, body_rect.top() + 16.0),
+                    pos2(body_rect.right() - 18.0, body_rect.bottom() - 18.0),
+                );
+                let scroll_content_w = (body_inner.width() - 10.0).max(220.0);
+
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(body_inner)
+                        .layout(Layout::top_down(Align::Min)),
+                    |ui| {
+                        ui.set_clip_rect(body_rect);
+                        ScrollArea::vertical()
+                            .id_salt(("settings_modal_body_scroll", self.settings_tab))
+                            .max_height(body_inner.height())
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(scroll_content_w);
+                                ui.set_max_width(scroll_content_w);
+                                match self.settings_tab {
+                                    SettingsTab::Account => {
+                                        self.render_settings_tab_account(ui, &mut toast_to_show);
+                                    }
+                                    SettingsTab::Appearance => {
+                                        if self.render_settings_tab_appearance(ui) {
+                                            settings_changed = true;
+                                        }
+                                    }
+                                    SettingsTab::System => {
+                                        if self.render_settings_tab_system(ui, &mut toast_to_show) {
+                                            settings_changed = true;
+                                        }
+                                    }
+                                    SettingsTab::DataAndPerf => {
+                                        if self
+                                            .render_settings_tab_data_perf(ui, &mut toast_to_show)
+                                        {
+                                            settings_changed = true;
+                                        }
+                                    }
+                                }
+                                ui.add_space(8.0);
+                            });
+                    },
+                );
+            });
+
+        if close_requested {
+            self.show_settings = false;
+            self.confirm_purge_data = false;
+            self.recording_hotkey = false;
+        }
+        if settings_changed {
+            self.save_settings();
+        }
+        if let Some((msg, is_err)) = toast_to_show {
+            self.show_toast(msg, is_err);
+        }
+    }
+
+    fn render_settings_tab_account(
+        &mut self,
+        ui: &mut Ui,
+        toast_out: &mut Option<(String, bool)>,
+    ) {
+        // Profil kartı
+        settings_card(ui, &self.colors, |ui| {
+            ui.horizontal(|ui| {
+                let (av_rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+                if let Some(tex) = &self.avatar_texture {
+                    ui.painter().image(
+                        tex.id(),
+                        av_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    ui.painter().circle_filled(
+                        av_rect.center(),
+                        28.0,
+                        self.colors.surface_container_high,
+                    );
+                    paint_icon(
+                        ui.painter(),
+                        av_rect.center(),
+                        26.0,
+                        UiIcon::UserCircle,
+                        self.colors.on_surface_variant,
+                    );
+                }
+
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    let (name, plan) = match &self.user_profile {
+                        Some(p) => (
+                            if p.display_name.trim().is_empty() {
+                                t(self.lang, TextKey::GoogleUserFallback)
+                            } else {
+                                p.display_name.as_str()
+                            },
+                            p.plan,
+                        ),
+                        None => (
+                            if matches!(self.bridge_status, BridgeStatus::AuthRequired) {
+                                t(self.lang, TextKey::NotSignedIn)
+                            } else {
+                                t(self.lang, TextKey::ProfileLoading)
+                            },
+                            SubscriptionTier::Free,
+                        ),
+                    };
+
+                    ui.label(
+                        self.typo
+                            .text(TextRole::Title, name, self.colors.on_surface),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let plan_bg = match plan {
+                            SubscriptionTier::Ultra | SubscriptionTier::Pro => Color32::from_rgba_unmultiplied(
+                                self.colors.primary.r(),
+                                self.colors.primary.g(),
+                                self.colors.primary.b(),
+                                40,
+                            ),
+                            SubscriptionTier::Free => self.colors.surface_container_high,
+                        };
+                        Frame::new()
+                            .fill(plan_bg)
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(10, 3))
+                            .show(ui, |ui| {
+                                ui.label(self.typo.text(
+                                    TextRole::LabelSmall,
+                                    fmt_plan_badge(self.lang, plan.label(self.lang)),
+                                    if matches!(plan, SubscriptionTier::Free) {
+                                        self.colors.on_surface_variant
+                                    } else {
+                                        self.colors.primary
+                                    },
+                                ));
+                            });
+
+                        let status_str = match &self.bridge_status {
+                            BridgeStatus::Authenticated => t(self.lang, TextKey::StatusActive),
+                            BridgeStatus::AuthRequired => t(self.lang, TextKey::StatusWaitingLogin),
+                            BridgeStatus::Starting | BridgeStatus::Connecting => {
+                                t(self.lang, TextKey::StatusConnecting)
+                            }
+                            BridgeStatus::Unavailable(_) => t(self.lang, TextKey::StatusOffline),
+                        };
+                        ui.label(self.typo.text(
+                            TextRole::LabelSmall,
+                            format!("· {status_str}"),
+                            self.colors.on_surface_muted,
+                        ));
+                    });
+                });
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // Oturum işlemleri kartı
+        settings_card(ui, &self.colors, |ui| {
+            ui.label(self.typo.text(
+                TextRole::BodyMedium,
+                t(self.lang, TextKey::SessionMgmtTitle),
+                self.colors.on_surface,
+            ));
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(self.typo.text(
+                    TextRole::LabelSmall,
+                    t(self.lang, TextKey::SessionMgmtDesc),
+                    self.colors.on_surface_muted,
+                ))
+                .wrap(),
+            );
+            ui.add_space(12.0);
+
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            ui.horizontal_wrapped(|ui| {
+                if accent_pill_button(
+                    ui,
+                    t(self.lang, TextKey::OpenAuthWindowBtn),
+                    &self.colors,
+                    self.typo,
+                ) {
+                    self.bridge.send(BridgeCommand::SetAuthWindowVisible(true));
+                }
+
+                if subtle_pill_button(
+                    ui,
+                    t(self.lang, TextKey::RefreshSessionHistoryBtn),
+                    &self.colors,
+                    self.typo,
+                    false,
+                ) {
+                    self.bridge.send(BridgeCommand::SyncAll);
+                    self.bridge.send(BridgeCommand::ReloadSession);
+                    *toast_out = Some((
+                        t(self.lang, TextKey::ToastRefreshingSession).to_owned(),
+                        false,
+                    ));
+                }
+
+                if subtle_pill_button(
+                    ui,
+                    t(self.lang, TextKey::SignOutBtn),
+                    &self.colors,
+                    self.typo,
+                    true,
+                ) {
+                    self.bridge.send(BridgeCommand::SignOut);
+                }
+            });
+        });
+    }
+
+    fn render_settings_tab_appearance(&mut self, ui: &mut Ui) -> bool {
+        let mut changed = false;
+        let lang = self.lang;
+
+        // 0. Canlı Dil Seçici (Sistem / Türkçe / English / Русский)
+        settings_card(ui, &self.colors, |ui| {
+            ui.label(self.typo.text(
+                TextRole::BodyMedium,
+                t(lang, TextKey::LanguageSectionTitle),
+                self.colors.on_surface,
+            ));
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(self.typo.text(
+                    TextRole::LabelSmall,
+                    t(lang, TextKey::LanguageDesc),
+                    self.colors.on_surface_muted,
+                ))
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            ui.horizontal_wrapped(|ui| {
+                let choices = [
+                    (LanguagePreference::Auto, t(lang, TextKey::LanguageAuto)),
+                    (LanguagePreference::Tr, "Türkçe"),
+                    (LanguagePreference::En, "English"),
+                    (LanguagePreference::Ru, "Русский"),
+                ];
+                for (pref, label) in choices {
+                    if choice_pill(
+                        ui,
+                        label,
+                        self.settings.language == pref,
+                        &self.colors,
+                        self.typo,
+                    ) && self.settings.language != pref
+                    {
+                        self.settings.language = pref;
+                        self.lang = pref.resolve();
+                        self.tray.update_language(self.lang);
+                        changed = true;
+                    }
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+        let lang = self.lang;
+
+        // Tema & Kontrast
+        settings_card(ui, &self.colors, |ui| {
+            ui.label(self.typo.text(
+                TextRole::BodyMedium,
+                t(lang, TextKey::ThemeContrastTitle),
+                self.colors.on_surface,
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                for (mode, label) in [
+                    (ThemeMode::Dark, t(lang, TextKey::ThemeDark)),
+                    (ThemeMode::Light, t(lang, TextKey::ThemeLight)),
+                ] {
+                    if choice_pill(ui, label, self.settings.theme == mode, &self.colors, self.typo) {
+                        self.settings.theme = mode;
+                        self.theme_dirty = true;
+                        changed = true;
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            if ui
+                .checkbox(
+                    &mut self.settings.high_contrast,
+                    t(lang, TextKey::HighContrastCheckbox),
+                )
+                .changed()
+            {
+                self.theme_dirty = true;
+                changed = true;
+            }
+        });
+
+        ui.add_space(12.0);
+
+        // Tipografi & Sohbet Sütun Genişliği
+        settings_card(ui, &self.colors, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(self.typo.text(
+                    TextRole::BodyMedium,
+                    fmt_font_scale(lang, self.settings.font_scale),
+                    self.colors.on_surface,
+                ));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.settings.font_scale, 0.90..=1.25)
+                                .step_by(0.05)
+                                .show_value(false),
+                        )
+                        .changed()
+                    {
+                        self.theme_dirty = true;
+                        changed = true;
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+            ui.label(self.typo.text(
+                TextRole::BodyMedium,
+                t(lang, TextKey::ChatColumnWidthTitle),
+                self.colors.on_surface,
+            ));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                for w in [
+                    ChatColumnWidth::Narrow,
+                    ChatColumnWidth::Standard,
+                    ChatColumnWidth::Wide,
+                ] {
+                    if choice_pill(
+                        ui,
+                        w.label(lang),
+                        self.settings.chat_column_width == w,
+                        &self.colors,
+                        self.typo,
+                    ) {
+                        self.settings.chat_column_width = w;
+                        changed = true;
+                    }
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // Akıcı Yazım Animasyonu ve Gönderim
+        settings_card(ui, &self.colors, |ui| {
+            ui.label(self.typo.text(
+                TextRole::BodyMedium,
+                t(lang, TextKey::StreamSpeedTitle),
+                self.colors.on_surface,
+            ));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                for spd in [
+                    StreamRevealSpeed::Calm,
+                    StreamRevealSpeed::Normal,
+                    StreamRevealSpeed::Fast,
+                ] {
+                    if choice_pill(
+                        ui,
+                        spd.label(lang),
+                        self.settings.stream_reveal_speed == spd,
+                        &self.colors,
+                        self.typo,
+                    ) {
+                        self.settings.stream_reveal_speed = spd;
+                        changed = true;
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            if ui
+                .checkbox(
+                    &mut self.settings.send_on_enter,
+                    t(lang, TextKey::SendOnEnterCheckbox),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+        });
+
+        changed
+    }
+
+    fn render_settings_tab_system(
+        &mut self,
+        ui: &mut Ui,
+        toast_out: &mut Option<(String, bool)>,
+    ) -> bool {
+        let mut changed = false;
+        let lang = self.lang;
+
+        // 1. Global Çağırma Kısayolu ve Çakışma / Rezerve Koruması
+        let mut reapply_hotkey = false;
+        settings_card(ui, &self.colors, |ui| {
+            ui.label(self.typo.text(
+                TextRole::BodyMedium,
+                t(lang, TextKey::GlobalHotkeyTitle),
+                self.colors.on_surface,
+            ));
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(self.typo.text(
+                    TextRole::LabelSmall,
+                    t(lang, TextKey::GlobalHotkeyDesc),
+                    self.colors.on_surface_muted,
+                ))
+                .wrap(),
+            );
+            ui.add_space(8.0);
+
+            if ui
+                .checkbox(
+                    &mut self.settings.global_hotkey_enabled,
+                    t(lang, TextKey::GlobalHotkeyEnableCheckbox),
+                )
+                .changed()
+            {
+                changed = true;
+                reapply_hotkey = true;
+                self.reserved_hotkey_warning = None;
+            }
+
+            if self.settings.global_hotkey_enabled {
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut self.settings.global_hotkey_toggle_hide,
+                        t(lang, TextKey::GlobalHotkeyToggleHideCheckbox),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                ui.add_space(10.0);
+                ui.label(self.typo.text(
+                    TextRole::LabelSmall,
+                    t(lang, TextKey::GlobalHotkeyPresetsLabel),
+                    self.colors.on_surface_variant,
+                ));
+                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                ui.horizontal_wrapped(|ui| {
+                    for preset in GlobalHotkey::safe_presets() {
+                        let label = preset.display_label();
+                        let selected = self.settings.global_hotkey == preset;
+                        if choice_pill(ui, &label, selected, &self.colors, self.typo) {
+                            self.settings.global_hotkey = preset;
+                            self.recording_hotkey = false;
+                            self.reserved_hotkey_warning = None;
+                            changed = true;
+                            reapply_hotkey = true;
+                        }
+                    }
+
+                    if !self.recording_hotkey {
+                        if subtle_pill_button(
+                            ui,
+                            t(lang, TextKey::GlobalHotkeyRecordBtn),
+                            &self.colors,
+                            self.typo,
+                            false,
+                        ) {
+                            self.recording_hotkey = true;
+                            self.reserved_hotkey_warning = None;
+                        }
+                    } else if subtle_pill_button(
+                        ui,
+                        t(lang, TextKey::GlobalHotkeyCancelRecordBtn),
+                        &self.colors,
+                        self.typo,
+                        true,
+                    ) {
+                        self.recording_hotkey = false;
+                    }
+                });
+
+                if self.recording_hotkey {
+                    ui.add_space(8.0);
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            self.colors.primary.r(),
+                            self.colors.primary.g(),
+                            self.colors.primary.b(),
+                            30,
+                        ))
+                        .stroke(Stroke::new(1.0, self.colors.primary))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(self.typo.text_medium(
+                                    TextRole::LabelSmall,
+                                    t(lang, TextKey::GlobalHotkeyRecordingHint),
+                                    self.colors.primary,
+                                ))
+                                .wrap(),
+                            );
+                        });
+                }
+            }
+
+            // Canlı kayıt / çakışma / rezerve durum şeridi
+            ui.add_space(10.0);
+            if let Some(ref reserved_lbl) = self.reserved_hotkey_warning {
+                Frame::new()
+                    .fill(self.colors.error_container)
+                    .stroke(Stroke::new(1.0, self.colors.warning))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.label(self.typo.text_medium(
+                            TextRole::LabelSmall,
+                            t(lang, TextKey::HotkeyReservedTitle),
+                            self.colors.warning,
+                        ));
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(self.typo.text(
+                                TextRole::LabelSmall,
+                                hotkey_reserved_message(lang, reserved_lbl),
+                                self.colors.on_error_container,
+                            ))
+                            .wrap(),
+                        );
+                    });
+            } else {
+                match &self.hotkey_status {
+                    HotkeyRegistrationStatus::Conflict { hotkey, .. } => {
+                        Frame::new()
+                            .fill(self.colors.error_container)
+                            .stroke(Stroke::new(1.0, self.colors.warning))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.label(self.typo.text_medium(
+                                    TextRole::LabelSmall,
+                                    t(lang, TextKey::HotkeyConflictTitle),
+                                    self.colors.warning,
+                                ));
+                                ui.add_space(2.0);
+                                ui.add(
+                                    egui::Label::new(self.typo.text(
+                                        TextRole::LabelSmall,
+                                        hotkey_conflict_message(lang, &hotkey.display_label()),
+                                        self.colors.on_error_container,
+                                    ))
+                                    .wrap(),
+                                );
+                            });
+                    }
+                    HotkeyRegistrationStatus::Reserved(hotkey) => {
+                        Frame::new()
+                            .fill(self.colors.error_container)
+                            .stroke(Stroke::new(1.0, self.colors.warning))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.label(self.typo.text_medium(
+                                    TextRole::LabelSmall,
+                                    t(lang, TextKey::HotkeyReservedTitle),
+                                    self.colors.warning,
+                                ));
+                                ui.add_space(2.0);
+                                ui.add(
+                                    egui::Label::new(self.typo.text(
+                                        TextRole::LabelSmall,
+                                        hotkey_reserved_message(lang, &hotkey.display_label()),
+                                        self.colors.on_error_container,
+                                    ))
+                                    .wrap(),
+                                );
+                            });
+                    }
+                    HotkeyRegistrationStatus::Registered(hotkey) => {
+                        ui.label(self.typo.text(
+                            TextRole::LabelSmall,
+                            hotkey_active_status(lang, &hotkey.display_label()),
+                            self.colors.success,
+                        ));
+                    }
+                    HotkeyRegistrationStatus::Disabled => {
+                        ui.label(self.typo.text(
+                            TextRole::LabelSmall,
+                            t(lang, TextKey::GlobalHotkeyStatusDisabled),
+                            self.colors.on_surface_muted,
+                        ));
+                    }
+                }
+            }
+        });
+        if reapply_hotkey {
+            self.tray.apply_hotkey(
+                self.settings.global_hotkey_enabled,
+                self.settings.global_hotkey.clone(),
+            );
+        }
+
+        ui.add_space(12.0);
+
+        // 2. Arka Plan ve Sistem Tepsisi
+        settings_card(ui, &self.colors, |ui| {
+            ui.label(self.typo.text(
+                TextRole::BodyMedium,
+                t(lang, TextKey::BackgroundTrayTitle),
+                self.colors.on_surface,
+            ));
+            ui.add_space(8.0);
+
+            if ui
+                .checkbox(
+                    &mut self.settings.minimize_to_tray,
+                    t(lang, TextKey::MinimizeToTrayCheckbox),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(self.typo.text(
+                    TextRole::LabelSmall,
+                    t(lang, TextKey::MinimizeToTrayDesc),
+                    self.colors.on_surface_muted,
+                ))
+                .wrap(),
+            );
+
+            ui.add_space(12.0);
+            if ui
+                .checkbox(
+                    &mut self.settings.launch_at_startup,
+                    t(lang, TextKey::LaunchAtStartupCheckbox),
+                )
+                .changed()
+            {
+                match set_windows_autostart(self.settings.launch_at_startup) {
+                    Ok(()) => {
+                        changed = true;
+                        *toast_out = Some((
+                            if self.settings.launch_at_startup {
+                                t(lang, TextKey::ToastAutostartEnabled).to_owned()
+                            } else {
+                                t(lang, TextKey::ToastAutostartDisabled).to_owned()
+                            },
+                            false,
+                        ));
+                    }
+                    Err(err) => {
+                        self.settings.launch_at_startup = is_windows_autostart_enabled();
+                        *toast_out = Some((err, true));
+                    }
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+
+        // 3. Pencere ve Erişilebilirlik
+        settings_card(ui, &self.colors, |ui| {
+            ui.label(self.typo.text(
+                TextRole::BodyMedium,
+                t(lang, TextKey::WindowAccessibilityTitle),
+                self.colors.on_surface,
+            ));
+            ui.add_space(8.0);
+            if ui
+                .checkbox(
+                    &mut self.settings.remember_window_bounds,
+                    t(lang, TextKey::RememberBoundsCheckbox),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.add_space(6.0);
+            if ui
+                .checkbox(
+                    &mut self.settings.reduce_motion,
+                    t(lang, TextKey::ReduceMotionCheckbox),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+        });
+
+        changed
+    }
+
+    fn render_settings_tab_data_perf(
+        &mut self,
+        ui: &mut Ui,
+        toast_out: &mut Option<(String, bool)>,
+    ) -> bool {
+        let mut changed = false;
+        let lang = self.lang;
+
+        // 1. Gizlilik ve Güvenlik Kontrolleri
+        let mut trigger_save_history = false;
+        settings_card(ui, &self.colors, |ui| {
+            ui.label(self.typo.text(
+                TextRole::BodyMedium,
+                t(lang, TextKey::PrivacySecurityTitle),
+                self.colors.on_surface,
+            ));
+            ui.add_space(8.0);
+
+            if ui
+                .checkbox(
+                    &mut self.settings.disable_local_history_cache,
+                    t(lang, TextKey::ZeroDiskTraceCheckbox),
+                )
+                .changed()
+            {
+                changed = true;
+                if self.settings.disable_local_history_cache {
+                    self.dirs.clear_local_history_files();
+                    *toast_out = Some((
+                        t(lang, TextKey::ToastZeroDiskEnabled).to_owned(),
+                        false,
+                    ));
+                } else {
+                    trigger_save_history = true;
+                    *toast_out = Some((
+                        t(lang, TextKey::ToastZeroDiskDisabled).to_owned(),
+                        false,
+                    ));
+                }
+            }
+            ui.add_space(3.0);
+            ui.add(
+                egui::Label::new(self.typo.text(
+                    TextRole::LabelSmall,
+                    t(lang, TextKey::ZeroDiskTraceDesc),
+                    self.colors.on_surface_muted,
+                ))
+                .wrap(),
+            );
+
+            ui.add_space(12.0);
+            if ui
+                .checkbox(
+                    &mut self.settings.hide_from_screen_capture,
+                    t(lang, TextKey::CaptureProtectionCheckbox),
+                )
+                .changed()
+            {
+                changed = true;
+                let ok = set_main_window_capture_protection(self.settings.hide_from_screen_capture);
+                self.capture_protection_applied = ok;
+                *toast_out = Some((
+                    if self.settings.hide_from_screen_capture {
+                        if ok {
+                            t(lang, TextKey::ToastCaptureEnabled).to_owned()
+                        } else {
+                            t(lang, TextKey::ToastCaptureFailed).to_owned()
+                        }
+                    } else {
+                        t(lang, TextKey::ToastCaptureDisabled).to_owned()
+                    },
+                    self.settings.hide_from_screen_capture && !ok,
+                ));
+            }
+            ui.add_space(3.0);
+            ui.add(
+                egui::Label::new(self.typo.text(
+                    TextRole::LabelSmall,
+                    t(lang, TextKey::CaptureProtectionDesc),
+                    self.colors.on_surface_muted,
+                ))
+                .wrap(),
+            );
+        });
+        if trigger_save_history {
+            self.save_history();
+        }
+
+        ui.add_space(12.0);
+
+        // 2. İzole Veri Klasörü ve Kalıcı Temizlik
+        settings_card(ui, &self.colors, |ui| {
+            ui.label(self.typo.text(
+                TextRole::BodyMedium,
+                t(lang, TextKey::IsolatedDataTitle),
+                self.colors.on_surface,
+            ));
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(self.typo.text(
+                    TextRole::LabelSmall,
+                    fmt_location_line(lang, &scrub(&self.dirs.root.to_string_lossy())),
+                    self.colors.on_surface_variant,
+                ))
+                .wrap(),
+            );
+            let hist_mode = if self.settings.disable_local_history_cache {
+                t(lang, TextKey::HistoryRamOnly)
+            } else {
+                t(lang, TextKey::HistoryDpapiEncrypted)
+            };
+            ui.label(self.typo.text(
+                TextRole::LabelSmall,
+                fmt_cache_history_summary(lang, &format_bytes(self.cached_media_bytes), hist_mode),
+                self.colors.on_surface_muted,
+            ));
+            ui.add_space(10.0);
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            ui.horizontal_wrapped(|ui| {
+                if subtle_pill_button(
+                    ui,
+                    t(lang, TextKey::OpenDataFolderBtn),
+                    &self.colors,
+                    self.typo,
+                    false,
+                ) {
+                    if let Err(err) = open_folder_in_explorer(&self.dirs.root) {
+                        *toast_out = Some((fmt_folder_open_error(lang, &err), true));
+                    }
+                }
+                if subtle_pill_button(
+                    ui,
+                    t(lang, TextKey::ClearMediaCacheBtn),
+                    &self.colors,
+                    self.typo,
+                    false,
+                ) {
+                    match self.dirs.clear_media_cache() {
+                        Ok(freed) => {
+                            self.cached_media_bytes = 0;
+                            *toast_out =
+                                Some((fmt_cache_cleared(lang, &format_bytes(freed)), false));
+                        }
+                        Err(err) => {
+                            *toast_out =
+                                Some((fmt_clear_error(lang, &scrub(&err.to_string())), true));
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+            if !self.confirm_purge_data {
+                if subtle_pill_button(
+                    ui,
+                    t(lang, TextKey::PurgeAllDataBtn),
+                    &self.colors,
+                    self.typo,
+                    true,
+                ) {
+                    self.confirm_purge_data = true;
+                }
+            } else {
+                Frame::new()
+                    .fill(self.colors.error_container)
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(self.typo.text(
+                                TextRole::LabelSmall,
+                                t(lang, TextKey::PurgeAllConfirmText),
+                                self.colors.on_error_container,
+                            ))
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if subtle_pill_button(
+                                ui,
+                                t(lang, TextKey::PurgeAllConfirmBtn),
+                                &self.colors,
+                                self.typo,
+                                true,
+                            ) {
+                                let freed = self.dirs.purge_all_local_data().unwrap_or(0);
+                                self.chat.clear_all_conversations();
+                                self.attachments = AttachmentRegistry::new();
+                                self.cached_media_bytes = 0;
+                                self.confirm_purge_data = false;
+                                *toast_out = Some((
+                                    fmt_purge_all_success(lang, &format_bytes(freed)),
+                                    false,
+                                ));
+                            }
+                            if subtle_pill_button(
+                                ui,
+                                t(lang, TextKey::CancelBtn),
+                                &self.colors,
+                                self.typo,
+                                false,
+                            ) {
+                                self.confirm_purge_data = false;
+                            }
+                        });
+                    });
+            }
+        });
+
+        ui.add_space(12.0);
+
+        // 3. Performans ve Medya Motoru
+        settings_card(ui, &self.colors, |ui| {
+            ui.label(self.typo.text(
+                TextRole::BodyMedium,
+                t(lang, TextKey::PerfMediaEngineTitle),
+                self.colors.on_surface,
+            ));
+            ui.add_space(8.0);
+            if ui
+                .checkbox(
+                    &mut self.settings.auto_native_media_fallback,
+                    t(lang, TextKey::NativeHttpsFallbackCheckbox),
+                )
+                .changed()
+            {
+                self.media_loader
+                    .set_auto_fallback_enabled(self.settings.auto_native_media_fallback);
+                changed = true;
+            }
+            ui.add_space(6.0);
+            if ui
+                .checkbox(
+                    &mut self.settings.show_perf_badge,
+                    t(lang, TextKey::ShowPerfBadgeCheckbox),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+        });
+
+        ui.add_space(12.0);
+
+        // 4. Uygulama ve Güvenlik Bilgisi
+        settings_card(ui, &self.colors, |ui| {
+            ui.label(self.typo.text(
+                TextRole::BodyMedium,
+                t(lang, TextKey::AppSecuritySummaryTitle),
+                self.colors.on_surface,
+            ));
+            ui.add_space(6.0);
+            let gpu_label = if self.has_wgpu_pipeline {
+                t(lang, TextKey::GpuWgpuHardware)
+            } else {
+                t(lang, TextKey::GpuProceduralMesh)
+            };
+            ui.add(
+                egui::Label::new(self.typo.text(
+                    TextRole::LabelSmall,
+                    fmt_app_security_summary(
+                        lang,
+                        env!("CARGO_PKG_VERSION"),
+                        gpu_label,
+                        self.synced_cookie_count,
+                    ),
+                    self.colors.on_surface_muted,
+                ))
+                .wrap(),
+            );
+        });
+
+        changed
+    }
+
+    /// Global kısayol çakışması veya Windows rezerve kısayol uyarısını uygulama üstünde
+    /// kapatılabilir ve "Ayarlar'ı Aç" butonlu belirgin bir bildirim çubuğu olarak çizer.
+    fn render_hotkey_alert_banner(&mut self, ctx: &egui::Context) {
+        if self.hotkey_banner_dismissed {
+            return;
+        }
+        let alert_text = if let Some(ref reserved_lbl) = self.reserved_hotkey_warning {
+            Some(hotkey_reserved_message(self.lang, reserved_lbl))
+        } else if let HotkeyRegistrationStatus::Conflict { ref hotkey, .. } = self.hotkey_status {
+            Some(hotkey_conflict_message(self.lang, &hotkey.display_label()))
+        } else if let HotkeyRegistrationStatus::Reserved(ref hotkey) = self.hotkey_status {
+            Some(hotkey_reserved_message(self.lang, &hotkey.display_label()))
+        } else {
+            None
+        };
+
+        let Some(message) = alert_text else {
+            return;
+        };
+
+        let screen = ctx.content_rect();
+        let mut open_settings = false;
+        let mut dismiss = false;
+
+        egui::Area::new(egui::Id::unique("gemini_hotkey_conflict_banner"))
+            .order(Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 18.0))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(self.colors.error_container)
+                    .stroke(Stroke::new(1.0, self.colors.warning))
+                    .corner_radius(CornerRadius::same(18))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 22,
+                        spread: 0,
+                        color: Color32::from_black_alpha(135),
+                    })
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.set_max_width((screen.width() - 64.0).clamp(280.0, 740.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
+                            ui.label(self.typo.text_medium(
+                                TextRole::BodyMedium,
+                                message,
+                                self.colors.on_error_container,
+                            ));
+                            if accent_pill_button(
+                                ui,
+                                t(self.lang, TextKey::OpenSettingsBtn),
+                                &self.colors,
+                                self.typo,
+                            ) {
+                                open_settings = true;
+                            }
+                            if icon_circle_button(
+                                ui,
+                                UiIcon::Close,
+                                28.0,
+                                self.colors.on_error_container,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                                None,
+                                t(self.lang, TextKey::DismissTooltip),
+                            )
+                            .clicked()
+                            {
+                                dismiss = true;
+                            }
+                        });
+                    });
+            });
+
+        if open_settings {
+            self.show_settings = true;
+            self.settings_tab = SettingsTab::System;
+            self.hotkey_banner_dismissed = true;
+        } else if dismiss {
+            self.hotkey_banner_dismissed = true;
+        }
+    }
+
+    fn render_toast(&mut self, ctx: &egui::Context) -> bool {
+        let Some(toast) = &self.toast else {
+            return false;
+        };
+        if Instant::now() >= toast.expires_at {
+            self.toast = None;
+            return false;
+        }
+
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("gemini_toast_banner"))
+            .order(Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 22.0))
+            .show(ctx, |ui| {
+                let (bg, fg) = if toast.is_error {
+                    (self.colors.error_container, self.colors.on_error_container)
+                } else {
+                    (self.colors.surface_container_high, self.colors.on_surface)
+                };
+
+                Frame::new()
+                    .fill(bg)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(20))
+                    .shadow(egui::Shadow {
+                        offset: [0, 4],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(110),
+                    })
+                    .inner_margin(Margin::symmetric(18, 9))
+                    .show(ui, |ui| {
+                        ui.set_max_width((screen.width() - 64.0).max(200.0));
+                        ui.label(self.typo.text(TextRole::BodyMedium, &toast.text, fg));
+                    });
+            });
+
+        true
+    }
+}
+
+impl eframe::App for GeminiDesktopApp {
+    /// Pencere sistem tepsisinde gizliyken bile `request_repaint()` geldiğinde çağrılır;
+    /// böylece tepsi menüsünden "Uygulamayı Aç" / "Tamamen Çıkış Yap" anında işlenir.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.process_tray_and_close_policy(ctx);
+        self.drain_all_background_events(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let dt = self.frame_governor.begin_frame();
+
+        // Pencere HWND oluştuğu ilk karede görev çubuğu ve Alt+Tab için 4 renkli Gemini WM_SETICON ata
+        if !self.window_icon_guard.is_applied() {
+            let _ = self.window_icon_guard.apply_to_main_window(
+                &self.icon_64_rgba,
+                64,
+                &self.icon_32_rgba,
+                32,
+            );
+        }
+
+        // Kullanıcı "Ekran görüntüsü ve kayıttan gizle" ayarını açık bıraktıysa açılışta HWND'ye uygula
+        if self.settings.hide_from_screen_capture
+            && !self.capture_protection_applied
+            && set_main_window_capture_protection(true)
+        {
+            self.capture_protection_applied = true;
+        }
+
+        if self.theme_dirty {
+            let (colors, typo) = apply_theme(
+                &ctx,
+                self.settings.theme,
+                self.settings.font_scale,
+                self.settings.high_contrast,
+            );
+            self.colors = colors;
+            self.typo = typo;
+            self.theme_dirty = false;
+        }
+
+        self.handle_global_shortcuts_and_drops(&ctx);
+        self.md_cache.prune_expired();
+
+        // Silinen sohbet satırlarının ~240 ms yumuşak kapanma animasyonunu ilerlet
+        let (deleting_animating, any_deleted) =
+            self.chat
+                .step_deleting_animations(dt, self.settings.reduce_motion);
+        if any_deleted {
+            self.save_history();
+        }
+
+        // Eğer aktif sohbetin uzak kimliği varsa, mesajları boşsa ve henüz yükleme isteği yoksa hemen başlat
+        if self.chat.active_conversation().should_show_history_loading()
+            && self.chat.active_load.is_none()
+        {
+            let active_id = self.chat.active_conversation_id.clone();
+            if let Some((request_id, remote_id)) = self.chat.begin_select_conversation(&active_id) {
+                self.bridge.send(BridgeCommand::SelectConversation {
+                    request_id,
+                    remote_id,
+                    force_navigate: false,
+                });
+            }
+        }
+
+        // Geçmiş sohbet yüklemesi zaman aşımına uğradıysa otomatik yeniden dene / güvenli kurtarmaya geç
+        if let Some((new_req_id, rid, force_navigate)) = self
+            .chat
+            .check_load_timeout(6.5, t(self.lang, TextKey::HistoryTimeoutError))
+        {
+            self.bridge.send(BridgeCommand::SelectConversation {
+                request_id: new_req_id,
+                remote_id: rid,
+                force_navigate,
+            });
+        }
+
+        let active_conv = self.chat.active_conversation();
+        let is_welcome_view = active_conv.messages.is_empty()
+            && !active_conv.should_show_history_loading()
+            && active_conv.load_error.is_none()
+            && active_conv.summary.remote_id.is_none();
+        let is_generating = self.chat.is_generating();
+        let col_max_w = self.settings.chat_column_width.max_px();
+
+        let luma_animating = self.luma_veil.step(
+            dt,
+            is_generating,
+            self.composer_focused_or_hovered,
+            self.settings.luma_veil_intensity,
+            self.settings.reduce_motion,
+        );
+        let welcome_glow_animating =
+            self.welcome_glow
+                .step(dt, is_welcome_view, self.settings.reduce_motion);
+
+        let mut springs_animating = self
+            .sidebar_spring
+            .step(dt, self.settings.reduce_motion)
+            || deleting_animating;
+        if self.view_transition.step(dt, self.settings.reduce_motion) {
+            springs_animating = true;
+        }
+        if self.chat.step_message_animations(
+            dt,
+            self.settings.stream_reveal_speed.multiplier(),
+            self.settings.reduce_motion,
+        ) {
+            springs_animating = true;
+        }
+        if let Some(lb) = &mut self.lightbox {
+            if lb.step_animation(dt, self.settings.reduce_motion) {
+                springs_animating = true;
+            }
+        }
+        let transition_opacity = self.view_transition.opacity();
+        let transition_slide_y = self.view_transition.slide_up_px();
+
+        // 1. Sol Menü (Sidebar)
+        let sidebar_width = self.sidebar_spring.value;
+        let mut sidebar_actions = Vec::new();
+        if sidebar_width > 2.0 {
+            egui::Panel::left("gemini_sidebar_panel")
+                .resizable(false)
+                .exact_size(sidebar_width)
+                .frame(
+                    Frame::new()
+                        .fill(self.colors.surface_container_low)
+                        .stroke(Stroke::NONE)
+                        .inner_margin(Margin::symmetric(12, 10)),
+                )
+                .show(ui, |ui| {
+                    if sidebar_width >= 150.0 {
+                        sidebar_actions = render_sidebar(
+                            ui,
+                            &mut self.chat,
+                            &mut self.sidebar_ui,
+                            &self.bridge_status,
+                            self.user_profile.as_ref(),
+                            self.avatar_texture.as_ref(),
+                            self.gemini_logo.as_ref(),
+                            self.lang,
+                            self.settings.theme,
+                            &self.colors,
+                            self.typo,
+                        );
+                    }
+                });
+        }
+
+        // 2. Ana Sohbet Kanvası (`#131314`)
+        let mut chat_actions = Vec::new();
+        let mut composer_actions = Vec::new();
+        let mut open_auth_requested = false;
+        let lightbox_open = self.lightbox.is_some();
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(self.colors.surface))
+            .show(ui, |ui| {
+                let main_rect = ui.max_rect();
+
+                if is_welcome_view {
+                    self.welcome_glow.paint(
+                        ui,
+                        main_rect,
+                        self.welcome_composer_center_y,
+                        self.settings.theme,
+                        self.has_wgpu_pipeline,
+                    );
+                }
+
+                egui::Panel::top("gemini_minimal_top")
+                    .resizable(false)
+                    .frame(Frame::NONE)
+                    .show(ui, |ui| {
+                        self.render_minimal_top_bar(ui, is_welcome_view);
+                    });
+
+                if is_welcome_view {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ui, |ui| {
+                            if transition_opacity < 0.999 {
+                                ui.multiply_opacity(transition_opacity);
+                            }
+                            let avail_h = ui.available_height();
+                            let top_spacer =
+                                ((avail_h - 240.0) * 0.42).max(28.0) + transition_slide_y;
+                            ui.add_space(top_spacer);
+
+                            ui.vertical_centered(|ui| {
+                                ui.label(self.typo.text(
+                                    TextRole::Display,
+                                    t(self.lang, TextKey::WelcomeHeading),
+                                    self.colors.on_surface,
+                                ));
+                            });
+
+                            ui.add_space(26.0);
+
+                            let res = render_composer(
+                                ui,
+                                &mut self.chat.composer_text,
+                                &self.chat.composer_attachments,
+                                &self.attachments,
+                                &mut self.composer_ui,
+                                &self.active_model_name,
+                                col_max_w,
+                                is_generating,
+                                self.settings.send_on_enter,
+                                &self.luma_veil,
+                                self.has_wgpu_pipeline,
+                                self.lang,
+                                self.settings.theme,
+                                &self.colors,
+                                self.typo,
+                            );
+                            composer_actions = res.actions;
+                            self.composer_focused_or_hovered = res.focused_or_hovered;
+
+                            if main_rect.height() > 10.0 {
+                                self.welcome_composer_center_y =
+                                    ((res.card_center_y - main_rect.top()) / main_rect.height())
+                                        .clamp(0.30, 0.72);
+                            }
+
+                            if matches!(self.bridge_status, BridgeStatus::AuthRequired) {
+                                ui.add_space(18.0);
+                                ui.vertical_centered(|ui| {
+                                    let resp = ui
+                                        .add(
+                                            egui::Label::new(self.typo.text(
+                                                TextRole::BodyMedium,
+                                                t(self.lang, TextKey::SignInWithGoogleCta),
+                                                self.colors.primary,
+                                            ))
+                                            .sense(Sense::click()),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                    if resp.clicked() {
+                                        open_auth_requested = true;
+                                    }
+                                });
+                            }
+                        });
+                } else {
+                    egui::Panel::bottom("gemini_composer_dock")
+                        .resizable(false)
+                        .frame(
+                            Frame::new()
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .shadow(egui::Shadow::NONE)
+                                .inner_margin(Margin {
+                                    left: 0,
+                                    right: 0,
+                                    top: 24,
+                                    bottom: 24,
+                                }),
+                        )
+                        .show(ui, |ui| {
+                            let res = render_composer(
+                                ui,
+                                &mut self.chat.composer_text,
+                                &self.chat.composer_attachments,
+                                &self.attachments,
+                                &mut self.composer_ui,
+                                &self.active_model_name,
+                                col_max_w,
+                                is_generating,
+                                self.settings.send_on_enter,
+                                &self.luma_veil,
+                                self.has_wgpu_pipeline,
+                                self.lang,
+                                self.settings.theme,
+                                &self.colors,
+                                self.typo,
+                            );
+                            composer_actions = res.actions;
+                            self.composer_focused_or_hovered = res.focused_or_hovered;
+                        });
+
+                    egui::CentralPanel::default()
+                        .frame(Frame::new().fill(self.colors.surface))
+                        .show(ui, |ui| {
+                            chat_actions = render_chat_view(
+                                ui,
+                                &mut self.chat,
+                                &self.attachments,
+                                &self.luma_veil,
+                                self.has_wgpu_pipeline,
+                                &self.md_cache,
+                                self.gemini_logo.as_ref(),
+                                col_max_w,
+                                lightbox_open,
+                                transition_opacity,
+                                transition_slide_y,
+                                self.lang,
+                                self.settings.theme,
+                                &self.colors,
+                                self.typo,
+                            );
+                        });
+                }
+            });
+
+        // 3. Composer açılır menüleri (Lightbox açıkken gizli)
+        if !lightbox_open && !self.show_settings {
+            render_composer_popovers(
+                &ctx,
+                &mut self.composer_ui,
+                &self.live_models,
+                &self.active_model_name,
+                self.settings.thinking_level,
+                self.lang,
+                &self.colors,
+                self.typo,
+                &mut composer_actions,
+            );
+        }
+
+        if open_auth_requested {
+            self.bridge.send(BridgeCommand::SetAuthWindowVisible(true));
+        }
+
+        // 4. Sidebar aksiyonları
+        for act in sidebar_actions {
+            match act {
+                SidebarAction::NewChat => {
+                    self.chat.create_new_conversation();
+                    self.welcome_glow.restart();
+                    self.view_transition.restart();
+                    self.bridge.send(BridgeCommand::NewChat);
+                }
+                SidebarAction::SelectConversation(id) => {
+                    self.view_transition.restart();
+                    if let Some((request_id, remote_id)) = self.chat.begin_select_conversation(&id)
+                    {
+                        self.bridge.send(BridgeCommand::SelectConversation {
+                            request_id,
+                            remote_id,
+                            force_navigate: false,
+                        });
+                    }
+                }
+                SidebarAction::TogglePin(id) => {
+                    self.chat.toggle_pin(&id);
+                    self.save_history();
+                }
+                SidebarAction::DeleteConversation(id) => {
+                    self.chat.begin_delete_conversation(&id);
+                    ctx.request_repaint();
+                }
+                SidebarAction::OpenSettings => {
+                    self.show_settings = true;
+                }
+                SidebarAction::ToggleAuthWindow => {
+                    let next = !self.auth_window_visible;
+                    self.bridge.send(BridgeCommand::SetAuthWindowVisible(next));
+                }
+                SidebarAction::SyncAll => {
+                    self.bridge.send(BridgeCommand::SyncAll);
+                    self.show_toast(t(self.lang, TextKey::ToastSyncingAll), false);
+                }
+                SidebarAction::CollapseSidebar => self.toggle_sidebar(),
+            }
+        }
+
+        // 5. Composer aksiyonları
+        for act in composer_actions {
+            match act {
+                ComposerAction::SendMessage => self.submit_prompt(None),
+                ComposerAction::StopGeneration => {
+                    self.bridge.send(BridgeCommand::StopGeneration);
+                    self.chat.stop_active_stream();
+                }
+                ComposerAction::OpenFilePicker => self.spawn_file_picker(&ctx),
+                ComposerAction::PasteFromClipboard => {
+                    self.spawn_clipboard_image_paste(&ctx, false);
+                }
+                ComposerAction::RemoveAttachment(id) => {
+                    self.chat.composer_attachments.retain(|x| *x != id);
+                    self.attachments.remove(id);
+                }
+                ComposerAction::RetryAttachment(id) => {
+                    if let Some(source) = self.attachments.reset_for_retry(id) {
+                        self.media_loader.enqueue(id, source);
+                    }
+                }
+                ComposerAction::OpenLightbox {
+                    attachments,
+                    selected,
+                } => {
+                    self.composer_ui.plus_menu_open = false;
+                    self.composer_ui.model_menu_open = false;
+                    self.lightbox = Some(LightboxState::open(attachments, selected));
+                }
+                ComposerAction::SelectLiveModel(model_name) => {
+                    self.active_model_name = model_name.clone();
+                    self.settings.selected_model_name = model_name.clone();
+                    for m in &mut self.live_models {
+                        m.selected = m.short_name.eq_ignore_ascii_case(&model_name);
+                    }
+                    self.save_settings();
+                    self.bridge.send(BridgeCommand::SelectModel {
+                        model_name: model_name.clone(),
+                    });
+                    self.show_toast(fmt_model_selected(self.lang, &model_name), false);
+                }
+                ComposerAction::SelectThinkingLevel(level) => {
+                    self.settings.thinking_level = level;
+                    self.save_settings();
+                    self.bridge
+                        .send(BridgeCommand::SelectThinkingLevel { level });
+                    self.show_toast(
+                        fmt_thinking_level_selected(self.lang, level.title(self.lang)),
+                        false,
+                    );
+                }
+                ComposerAction::RefreshLiveModels => {
+                    self.bridge.send(BridgeCommand::SyncAll);
+                }
+            }
+        }
+
+        // 6. Tam ekran opak Lightbox (en üst katman)
+        if let Some(mut lb) = self.lightbox.take() {
+            let keep_open = render_lightbox(
+                &ctx,
+                &mut lb,
+                &self.attachments,
+                self.lang,
+                &self.colors,
+                self.typo,
+                &mut chat_actions,
+            );
+            if keep_open {
+                self.lightbox = Some(lb);
+            }
+        }
+
+        // 7. Chat & Lightbox aksiyonları
+        for act in chat_actions {
+            match act {
+                ChatViewAction::CopyText(text) => {
+                    let msg = t(self.lang, TextKey::ToastResponseCopied);
+                    self.copy_text_to_clipboard(&ctx, text, msg);
+                }
+                ChatViewAction::Markdown(MarkdownAction::CopyCode { block_key, code }) => {
+                    self.md_cache.mark_copied(block_key);
+                    let msg = t(self.lang, TextKey::ToastCodeCopied);
+                    self.copy_text_to_clipboard(&ctx, code, msg);
+                }
+                ChatViewAction::Markdown(MarkdownAction::OpenUrl(url)) => {
+                    if is_safe_external_url(&url) {
+                        ctx.open_url(egui::OpenUrl::new_tab(url));
+                    } else {
+                        self.show_toast(t(self.lang, TextKey::ToastUnsafeLinkBlocked), true);
+                    }
+                }
+                ChatViewAction::RetryAttachment(id) => {
+                    if let Some(source) = self.attachments.reset_for_retry(id) {
+                        self.media_loader.enqueue(id, source);
+                    }
+                }
+                ChatViewAction::RetryLoadHistory => {
+                    if let Some((request_id, remote_id)) =
+                        self.chat.manual_retry_active_conversation()
+                    {
+                        self.view_transition.restart();
+                        self.bridge.send(BridgeCommand::SelectConversation {
+                            request_id,
+                            remote_id,
+                            force_navigate: true,
+                        });
+                    }
+                }
+                ChatViewAction::OpenLightbox {
+                    attachments,
+                    selected,
+                } => {
+                    self.composer_ui.plus_menu_open = false;
+                    self.composer_ui.model_menu_open = false;
+                    self.lightbox = Some(LightboxState::open(attachments, selected));
+                }
+                ChatViewAction::SaveAttachmentToDisk(id) => {
+                    self.spawn_save_attachment(id, &ctx);
+                }
+                ChatViewAction::CopyAttachmentToClipboard(id) => {
+                    self.copy_attachment_image(id);
+                }
+            }
+        }
+
+        // 8. Dosya sürükle-bırak katmanı
+        let hovered_count = ctx.input(|i| i.raw.hovered_files.len());
+        if hovered_count > 0 && self.lightbox.is_none() {
+            render_drag_drop_overlay(&ctx, self.lang, &self.colors, self.typo, hovered_count);
+        }
+
+        // 9. Modern Sekmeli Ayarlar modalı, Kısayol Çakışma Uyarısı & Toast bildirimleri
+        if self.show_settings {
+            self.render_modern_settings_modal(&ctx);
+        } else {
+            self.render_hotkey_alert_banner(&ctx);
+        }
+        let toast_active = self.render_toast(&ctx);
+
+        // 10. Sıkı Idle-Sleep Frame Yöneticisi — tüm aksiyonlar işlendikten SONRA güncel durumu ölçer
+        // Böylece sohbet tıklaması / silme / geçiş başlangıcında asla ilk kare kaçırılmaz,
+        // animasyonlar ve akış tamponu bitince anında 0 FPS uyku moduna geçer.
+        let is_history_loading_now = self.chat.active_conversation().should_show_history_loading();
+        let activity = FrameActivity {
+            streaming: self.chat.is_streaming() || self.chat.any_reveal_animating(),
+            thinking: self.chat.is_thinking(),
+            luma_veil_animating: luma_animating
+                || welcome_glow_animating
+                || is_history_loading_now,
+            springs_animating: springs_animating
+                || self.view_transition.is_active()
+                || self.chat.has_deleting_conversations(),
+            media_spinners_active: self.attachments.any_loading(),
+            toast_active: toast_active || self.md_cache.any_copy_feedback_active(),
+        };
+        self.frame_governor.end_frame(&ctx, activity);
+    }
+
+    fn on_exit(&mut self) {
+        self.save_settings();
+        self.save_history();
+        self.cookie_vault.clear();
+        self.bridge.shutdown();
+        self.tray.shutdown();
+    }
+}
+
+fn settings_card(ui: &mut Ui, colors: &Md3Colors, body: impl FnOnce(&mut Ui)) {
+    let card_w = ui.available_width().max(200.0);
+    let inner_w = (card_w - 32.0).max(168.0);
+    Frame::new()
+        .fill(colors.surface)
+        .stroke(Stroke::new(1.0, colors.outline_variant))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                body(ui);
+            });
+        });
+}
+
+fn accent_pill_button(ui: &mut Ui, label: &str, colors: &Md3Colors, typo: Md3Typography) -> bool {
+    let btn = egui::Button::new(typo.text_bold(TextRole::BodyMedium, label, colors.on_primary))
+        .fill(colors.primary)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(18))
+        .min_size(Vec2::new(0.0, 34.0));
+    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+fn subtle_pill_button(
+    ui: &mut Ui,
+    label: &str,
+    colors: &Md3Colors,
+    typo: Md3Typography,
+    danger: bool,
+) -> bool {
+    let (bg, fg) = if danger {
+        (colors.error_container, colors.on_error_container)
+    } else {
+        (colors.surface_container_high, colors.on_surface)
+    };
+    let btn = egui::Button::new(typo.text_medium(TextRole::BodyMedium, label, fg))
+        .fill(bg)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(18))
+        .min_size(Vec2::new(0.0, 34.0));
+    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+fn choice_pill(
+    ui: &mut Ui,
+    label: &str,
+    selected: bool,
+    colors: &Md3Colors,
+    typo: Md3Typography,
+) -> bool {
+    let (bg, fg) = if selected {
+        (colors.primary, colors.on_primary)
+    } else {
+        (colors.surface_container_high, colors.on_surface_variant)
+    };
+    let btn = egui::Button::new(typo.text_medium(TextRole::LabelSmall, label, fg))
+        .fill(bg)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(14))
+        .min_size(Vec2::new(78.0, 30.0));
+    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+fn is_supported_image_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico"
+            )
+        })
+        .unwrap_or(false)
+}

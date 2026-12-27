@@ -1,0 +1,71 @@
+# Rust / Cargo build outputs & compiled binaries
+/target/
+target/
+/dist/
+dist/
+**/*.rs.bk
+*.pdb
+*.exe
+*.dll
+*.o
+*.obj
+*.lib
+*.exp
+
+# WebView2 User Data Folders & browser profiles (NEVER commit)
+*.WebView2/
+*.WebView2
+EBWebView/
+webview2/
+webview2_data/
+user_data/
+local_data/
+
+# Session, cookie, auth token & secret artifacts (NEVER commit)
+.env
+.env.*
+*session*
+*cookie*
+*token*
+*secret*
+*credential*
+# Keep our Rust source module tracked despite the *session* guard above
+!src/backend/session.rs
+
+# Local runtime cache, chat history & user settings
+cache/
+media_cache/
+history/
+config/
+history.json
+conversations.json
+conversations.bin
+settings.json
+
+# Logs, crash dumps & databases
+*.log
+crash.log
+crash_*.txt
+debug.txt
+logs/
+*.db
+*.db-*
+*.sqlite
+*.sqlite*
+*.ldb
+
+# Proprietary fonts (keep local, do not publish to GitHub)
+assets/fonts/GoogleSans*.ttf
+
+# IDE, OS & Antigravity temporary metadata
+.vscode/
+.idea/
+.antigravity/
+.agent/
+.gemini/
+*.swp
+*.swo
+*.tmp
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,19 @@
+# gemini-desktop — Cargo derleme ve yayın hijyeni yapılandırması
+#
+# Herkese açık yayın (GitHub Release) derlemelerinde yerel Windows kullanıcı
+# dizininin (C:\Users\<kullanıcı>) üretilen ikili (.exe) dizgelerine sızmasını
+# tamamen engellemek için PowerShell üzerinde şu komutla derleyin:
+#
+#   $u = $env:USERPROFILE
+#   $uf = $u -replace '\\', '/'
+#   $p = (Get-Location).Path
+#   $pf = $p -replace '\\', '/'
+#   $env:RUSTFLAGS = "--remap-path-prefix=$u=/u --remap-path-prefix=$uf=/u --remap-path-prefix=$p=/src --remap-path-prefix=$pf=/src"
+#   cargo build --release
+#
+# Not: Bu dosyaya asla kişisel kullanıcı adı veya yerel makine yolu yazılmaz.
+
+[build]
+# Gereksiz çıktı ve mutlak yol sızıntısını azaltır; [profile.release] içindeki
+# strip="symbols", debug=false, lto="thin", codegen-units=1 ile birlikte çalışır.
+incremental = false

@@ -1,0 +1,108 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Windows x64 (Check, Test & Release)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (zero warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --all-targets
+
+      - name: Build path-remapped release binary
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: |
+          $u = $env:USERPROFILE
+          $uf = $u -replace '\\', '/'
+          $p = (Get-Location).Path
+          $pf = $p -replace '\\', '/'
+          $env:RUSTFLAGS = "--remap-path-prefix=$u=/user --remap-path-prefix=$uf=/user --remap-path-prefix=$p=/src --remap-path-prefix=$pf=/src"
+          cargo build --release --locked
+
+      - name: Verify binary hygiene and package Windows x64 ZIP + SHA256
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: |
+          $exe = "target\release\gemini-desktop.exe"
+          $dll = "target\release\WebView2Loader.dll"
+
+          if (-not (Test-Path $exe)) { throw "Missing release binary: $exe" }
+          if (-not (Test-Path $dll)) { throw "Missing WebView2Loader.dll: $dll" }
+
+          # Verify zero local runner path leakage in binary strings
+          $raw = [System.IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $latin1 = [System.Text.Encoding]::GetEncoding(28591).GetString($raw)
+          $utf16  = [System.Text.Encoding]::Unicode.GetString($raw)
+          if ($latin1 -match [regex]::Escape($env:USERPROFILE) -or $utf16 -match [regex]::Escape($env:USERPROFILE)) {
+            throw "Local runner USERPROFILE leaked into release binary!"
+          }
+
+          $stage = "dist\gemini-desktop-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $exe -Destination $stage
+          Copy-Item $dll -Destination $stage
+          Copy-Item "LICENSE" -Destination $stage
+          Copy-Item "SECURITY.md" -Destination $stage
+
+          $zipPath = "dist\gemini-desktop-windows-x64.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeHash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $dllHash = (Get-FileHash -Path $dll -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          @(
+            "$zipHash  gemini-desktop-windows-x64.zip"
+            "$exeHash  gemini-desktop.exe"
+            "$dllHash  WebView2Loader.dll"
+          ) | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ASCII
+
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Upload build artifact (workflow_dispatch & tags)
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemini-desktop-windows-x64
+          path: |
+            dist/gemini-desktop-windows-x64.zip
+            dist/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/gemini-desktop-windows-x64.zip
+            dist/SHA256SUMS.txt

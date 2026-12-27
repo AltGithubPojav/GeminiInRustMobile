@@ -1,0 +1,90 @@
+[package]
+name = "gemini-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-lightweight native Rust desktop client for Google Gemini with hybrid WebView2 bridge and GPU-accelerated LumaVeil."
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+# Native GPU-accelerated UI (egui / eframe with wgpu backend)
+eframe = { version = "0.38", default-features = false, features = [
+    "wgpu",
+    "default_fonts",
+    "system_fonts",
+    "clipboard",
+    "links",
+] }
+egui = "0.38"
+bytemuck = { version = "1.25", features = ["derive"] }
+
+# Async runtime & native HTTP fallback (Windows SChannel native TLS — zero CMake/OpenSSL bloat)
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "macros"] }
+reqwest = { version = "0.13", default-features = false, features = [
+    "native-tls",
+    "charset",
+    "http2",
+    "gzip",
+    "deflate",
+    "brotli",
+    "system-proxy",
+] }
+
+# Multi-photo media decoding, SVG logo rasterization, clipboard paste, and native file dialogs
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "webp",
+    "gif",
+    "bmp",
+    "ico",
+] }
+resvg = { version = "0.45.1", default-features = false }
+arboard = "3.7"
+rfd = { version = "0.18", default-features = false }
+
+# Serialization, IPC payloads, URLs, privacy sanitization, concurrency
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.23"
+url = "2.5"
+regex = "1.13"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+
+# Structured, scrubbed diagnostics
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+resvg = { version = "0.45.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+debug = false
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

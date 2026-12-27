@@ -1,0 +1,730 @@
+//! GPU hızlandırmalı, her zaman sabit açık `LumaVeil` efektleri ve
+//! renk kırılması (banding) yapmayan dithered WGSL mavi karşılama arka planı.
+//!
+//! - `ComposerBorder`: Yazma kutusunun çevresinde ince, abartısız cam kenar ışıltısı.
+//! - `HeaderRibbon`: Aktif yanıt üretilirken üst kenarda ince aurora şeridi.
+//! - `ThinkingPill`: Düşünme göstergesi hapı içinde sakin dalga akışı.
+//! - `WelcomeGlow`: Boş sohbet açıldığında yavaşça beliren (fade-in / gentle expand),
+//!   Interleaved Gradient Noise (IGN) dithering ile 0 color banding garantili derin
+//!   lacivert/mavi radyal arka plan ışıması.
+//!
+//! Sıkı Idle-Sleep Optimizasyonu:
+//! - Tüm geçişler tamamlanıp uygulama boşta kaldığında `step` `false` döner ve
+//!   0 FPS / ~0% GPU uyku moduna geçilir.
+
+use crate::ui::theme::{Md3Colors, ThemeMode};
+use bytemuck::{Pod, Zeroable};
+use eframe::egui_wgpu::{self, wgpu};
+use egui::{Color32, Pos2, Rect, Shape, Ui};
+use std::borrow::Cow;
+use std::num::NonZeroU64;
+
+/// Yazma kutusu etrafındaki LumaVeil WGSL quad genişletme payı (px).
+/// Dış sönümleme 14 px içinde kesin olarak 0.0'a indiğinden quad sınırında 10 px
+/// saf saydam güvenlik payı kalır ve dikdörtgen kenar izi oluşması imkansızdır.
+pub const COMPOSER_HALO_PAD: f32 = 24.0;
+
+const SLOT_COUNT: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum LumaVeilMode {
+    ComposerBorder = 0,
+    HeaderRibbon = 1,
+    ThinkingPill = 2,
+    WelcomeGlow = 3,
+}
+
+impl LumaVeilMode {
+    fn slot(self) -> usize {
+        self as usize
+    }
+}
+
+/// Boş sohbet ekranındaki derin mavi radyal arka planın yavaşça açılma (fade-in / expand) denetleyicisi.
+#[derive(Debug, Clone)]
+pub struct WelcomeGlowController {
+    /// Lineer ilerleme `[0.0, 1.0]`.
+    progress: f32,
+    was_visible: bool,
+}
+
+impl Default for WelcomeGlowController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WelcomeGlowController {
+    pub fn new() -> Self {
+        Self {
+            progress: 0.0,
+            was_visible: false,
+        }
+    }
+
+    /// Yeni/boş sohbete geçildiğinde yumuşak açılış animasyonunu sıfırdan başlatır.
+    pub fn restart(&mut self) {
+        self.progress = 0.0;
+        self.was_visible = true;
+    }
+
+    /// Animasyonu `dt` saniye ilerletir. Yalnızca `0.0 -> 1.0` açılışı sürerken `true` döner;
+    /// `1.0` olduğunda tamamen durarak 0 FPS idle-sleep'i korur.
+    pub fn step(&mut self, dt: f32, is_visible: bool, reduce_motion: bool) -> bool {
+        if !is_visible {
+            self.was_visible = false;
+            self.progress = 0.0;
+            return false;
+        }
+
+        if !self.was_visible {
+            self.was_visible = true;
+            self.progress = 0.0;
+        }
+
+        if reduce_motion {
+            self.progress = 1.0;
+            return false;
+        }
+
+        if self.progress >= 1.0 {
+            self.progress = 1.0;
+            return false;
+        }
+
+        // Yaklaşık 1.15 saniyede yavaş, sakin ve akıcı açılış
+        self.progress = (self.progress + dt.clamp(0.0005, 0.05) * 0.88).min(1.0);
+        self.progress < 1.0
+    }
+
+    /// Yumuşak cubic ease-out eğrisi (`[0.0, 1.0]`).
+    pub fn eased(&self) -> f32 {
+        let t = self.progress.clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
+    }
+
+    /// Yazma kutusunun arkasından dışarıya pürüzsüz dağılan dithered WGSL mavi arka planı çizer.
+    pub fn paint(
+        &self,
+        ui: &Ui,
+        area: Rect,
+        center_y_norm: f32,
+        theme: ThemeMode,
+        has_wgpu_pipeline: bool,
+    ) {
+        if theme != ThemeMode::Dark || area.width() <= 4.0 || area.height() <= 4.0 {
+            return;
+        }
+        let eased = self.eased();
+        if eased <= 0.002 {
+            return;
+        }
+
+        if has_wgpu_pipeline {
+            let uniform = LumaVeilUniform {
+                rect_size: [area.width(), area.height()],
+                time: center_y_norm.clamp(0.25, 0.80),
+                energy: eased,
+                corner_radius: 0.0,
+                mode: LumaVeilMode::WelcomeGlow as u32,
+                is_light: 0,
+                _pad: 0,
+            };
+            let callback = egui_wgpu::Callback::new_paint_callback(
+                area,
+                LumaVeilPaintCallback {
+                    slot: LumaVeilMode::WelcomeGlow.slot(),
+                    uniform,
+                },
+            );
+            ui.painter().add(Shape::Callback(callback));
+        }
+    }
+}
+
+/// Her zaman sabit açık LumaVeil durum yöneticisi (boşta 0 FPS uyku garantili).
+#[derive(Debug, Clone)]
+pub struct LumaVeilController {
+    phase: f32,
+    energy: f32,
+    target_energy: f32,
+    is_flowing: bool,
+}
+
+impl Default for LumaVeilController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LumaVeilController {
+    pub fn new() -> Self {
+        Self {
+            phase: 0.0,
+            energy: 0.0,
+            target_energy: 0.0,
+            is_flowing: false,
+        }
+    }
+
+    /// `LumaVeil` her zaman sabit açıktır; yalnızca aktif yanıt üretimi veya yumuşak geçiş
+    /// sırasında yeniden çizim ister, boşta tamamen uyur.
+    pub fn step(
+        &mut self,
+        dt: f32,
+        is_generating: bool,
+        composer_focused_or_hovered: bool,
+        intensity: f32,
+        reduce_motion: bool,
+    ) -> bool {
+        let clamped_intensity = intensity.clamp(0.25, 1.25);
+        self.is_flowing = is_generating;
+
+        self.target_energy = if is_generating {
+            0.90 * clamped_intensity
+        } else if composer_focused_or_hovered {
+            0.28 * clamped_intensity
+        } else {
+            0.0
+        };
+
+        let diff = self.target_energy - self.energy;
+        let is_transitioning = diff.abs() > 0.0025;
+
+        if reduce_motion {
+            self.energy = self.target_energy;
+        } else if is_transitioning {
+            let speed = if diff > 0.0 { 6.5 } else { 4.0 };
+            let factor = 1.0 - (-speed * dt.clamp(0.0005, 0.05)).exp();
+            self.energy += diff * factor;
+        } else {
+            self.energy = self.target_energy;
+        }
+
+        if self.energy < 0.002 && self.target_energy == 0.0 {
+            self.energy = 0.0;
+        }
+
+        if self.is_flowing && !reduce_motion {
+            self.phase = (self.phase + dt * 1.25) % (std::f32::consts::TAU * 64.0);
+        }
+
+        (self.is_flowing && !reduce_motion) || is_transitioning
+    }
+
+    pub fn is_awake(&self) -> bool {
+        self.energy > 0.002
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(
+        &self,
+        ui: &Ui,
+        rect: Rect,
+        mode: LumaVeilMode,
+        corner_radius: f32,
+        theme: ThemeMode,
+        colors: &Md3Colors,
+        has_wgpu_pipeline: bool,
+    ) {
+        if !self.is_awake() || rect.width() <= 1.0 || rect.height() <= 1.0 {
+            return;
+        }
+
+        let effective_energy = match mode {
+            LumaVeilMode::ComposerBorder => self.energy,
+            LumaVeilMode::HeaderRibbon => {
+                if self.is_flowing {
+                    self.energy * 0.85
+                } else {
+                    (self.energy - 0.30).max(0.0) * 1.4
+                }
+            }
+            LumaVeilMode::ThinkingPill => self.energy.max(0.68),
+            LumaVeilMode::WelcomeGlow => self.energy,
+        };
+
+        if effective_energy <= 0.003 {
+            return;
+        }
+
+        if has_wgpu_pipeline {
+            let uniform = LumaVeilUniform {
+                rect_size: [rect.width(), rect.height()],
+                time: self.phase,
+                energy: effective_energy,
+                corner_radius,
+                mode: mode as u32,
+                is_light: u32::from(theme == ThemeMode::Light),
+                _pad: 0,
+            };
+
+            let callback = egui_wgpu::Callback::new_paint_callback(
+                rect,
+                LumaVeilPaintCallback {
+                    slot: mode.slot(),
+                    uniform,
+                },
+            );
+            ui.painter().add(Shape::Callback(callback));
+        } else {
+            paint_procedural_mesh_fallback(ui, rect, mode, effective_energy, self.phase, colors);
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct LumaVeilUniform {
+    rect_size: [f32; 2],
+    time: f32,
+    energy: f32,
+    corner_radius: f32,
+    mode: u32,
+    is_light: u32,
+    _pad: u32,
+}
+
+struct LumaVeilGpuResources {
+    pipeline: wgpu::RenderPipeline,
+    uniform_buffers: [wgpu::Buffer; SLOT_COUNT],
+    bind_groups: [wgpu::BindGroup; SLOT_COUNT],
+}
+
+pub fn init_gpu_pipeline(render_state: Option<&egui_wgpu::RenderState>) -> bool {
+    let Some(state) = render_state else {
+        return false;
+    };
+
+    let device = &state.device;
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("luma_veil_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(LUMA_VEIL_WGSL)),
+    });
+
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("luma_veil_bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: NonZeroU64::new(std::mem::size_of::<LumaVeilUniform>() as u64),
+            },
+            count: None,
+        }],
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("luma_veil_pipeline_layout"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("luma_veil_pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: state.target_format,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let uniform_buffers: [wgpu::Buffer; SLOT_COUNT] = std::array::from_fn(|i| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("luma_veil_uniform_{i}")),
+            size: std::mem::size_of::<LumaVeilUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    });
+
+    let bind_groups: [wgpu::BindGroup; SLOT_COUNT] = std::array::from_fn(|i| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("luma_veil_bg_{i}")),
+            layout: &bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffers[i].as_entire_binding(),
+            }],
+        })
+    });
+
+    state.renderer.write().callback_resources.insert(LumaVeilGpuResources {
+        pipeline,
+        uniform_buffers,
+        bind_groups,
+    });
+
+    true
+}
+
+struct LumaVeilPaintCallback {
+    slot: usize,
+    uniform: LumaVeilUniform,
+}
+
+impl egui_wgpu::CallbackTrait for LumaVeilPaintCallback {
+    fn prepare(
+        &self,
+        _device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        _egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(res) = callback_resources.get::<LumaVeilGpuResources>() {
+            queue.write_buffer(
+                &res.uniform_buffers[self.slot],
+                0,
+                bytemuck::bytes_of(&self.uniform),
+            );
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        callback_resources: &egui_wgpu::CallbackResources,
+    ) {
+        if let Some(res) = callback_resources.get::<LumaVeilGpuResources>() {
+            render_pass.set_pipeline(&res.pipeline);
+            render_pass.set_bind_group(0, &res.bind_groups[self.slot], &[]);
+            render_pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+fn paint_procedural_mesh_fallback(
+    ui: &Ui,
+    rect: Rect,
+    mode: LumaVeilMode,
+    energy: f32,
+    phase: f32,
+    colors: &Md3Colors,
+) {
+    let stops = [
+        colors.primary,
+        colors.gemini_violet,
+        colors.gemini_cyan,
+        colors.gemini_magenta,
+    ];
+    let segments = 24usize;
+    let mut mesh = egui::Mesh::default();
+    let alpha_scale = match mode {
+        LumaVeilMode::HeaderRibbon => 0.35 * energy,
+        LumaVeilMode::ComposerBorder => 0.25 * energy,
+        LumaVeilMode::ThinkingPill => 0.55 * energy,
+        LumaVeilMode::WelcomeGlow => 0.12 * energy,
+    };
+
+    for i in 0..=segments {
+        let frac = i as f32 / segments as f32;
+        let x = egui::lerp(rect.left()..=rect.right(), frac);
+        let wave = ((frac * std::f32::consts::TAU + phase).sin() * 0.5 + 0.5) * 3.0;
+        let idx = (wave.floor() as usize) % stops.len();
+        let next = (idx + 1) % stops.len();
+        let t = wave.fract();
+        let c0 = stops[idx];
+        let c1 = stops[next];
+        let r = egui::lerp(c0.r() as f32..=c1.r() as f32, t) as u8;
+        let g = egui::lerp(c0.g() as f32..=c1.g() as f32, t) as u8;
+        let b = egui::lerp(c0.b() as f32..=c1.b() as f32, t) as u8;
+        let top_color = Color32::from_rgba_unmultiplied(r, g, b, (alpha_scale * 200.0) as u8);
+        let bot_color = Color32::from_rgba_unmultiplied(r, g, b, 0);
+
+        let base = mesh.vertices.len() as u32;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x, rect.top()),
+            uv: Pos2::ZERO,
+            color: top_color,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x, rect.bottom()),
+            uv: Pos2::ZERO,
+            color: bot_color,
+        });
+        if i > 0 {
+            let prev = base - 2;
+            mesh.indices
+                .extend_from_slice(&[prev, prev + 1, base, base, prev + 1, base + 1]);
+        }
+    }
+
+    ui.painter().add(Shape::mesh(mesh));
+}
+
+/// Dithered (Interleaved Gradient Noise) WGSL Shader:
+/// Mode 0 = Composer kenar ışığı, Mode 1 = Üst kenar şeridi,
+/// Mode 2 = Düşünme hapı, Mode 3 = Pürüzsüz derin lacivert/mavi karşılama arka planı.
+const LUMA_VEIL_WGSL: &str = r#"
+struct Uniforms {
+    rect_size: vec2<f32>,
+    time: f32,
+    energy: f32,
+    corner_radius: f32,
+    mode: u32,
+    is_light: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(0)
+var<uniform> u: Uniforms;
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>( 3.0,  1.0),
+        vec2<f32>(-1.0,  1.0)
+    );
+    var out: VsOut;
+    let p = pos[vid];
+    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+    return out;
+}
+
+// 8-bit color banding'i tamamen yok eden Interleaved Gradient Noise (IGN)
+fn ign_dither(pixel_xy: vec2<f32>) -> f32 {
+    let n = fract(52.9829189 * fract(dot(pixel_xy, vec2<f32>(0.06711056, 0.00583715))));
+    return (n - 0.5) / 255.0;
+}
+
+fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - b + vec2<f32>(r, r);
+    return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+fn gemini_subtle_palette(t: f32) -> vec3<f32> {
+    let c_accent = vec3<f32>(0.659, 0.780, 0.980);
+    let c_indigo = vec3<f32>(0.455, 0.580, 0.960);
+    let c_violet = vec3<f32>(0.680, 0.550, 0.940);
+    let c_cyan   = vec3<f32>(0.460, 0.820, 0.950);
+
+    let x = fract(t) * 4.0;
+    if (x < 1.0) {
+        return mix(c_accent, c_indigo, smoothstep(0.0, 1.0, x));
+    } else if (x < 2.0) {
+        return mix(c_indigo, c_violet, smoothstep(0.0, 1.0, x - 1.0));
+    } else if (x < 3.0) {
+        return mix(c_violet, c_cyan, smoothstep(0.0, 1.0, x - 2.0));
+    } else {
+        return mix(c_cyan, c_accent, smoothstep(0.0, 1.0, x - 3.0));
+    }
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let size = max(u.rect_size, vec2<f32>(1.0, 1.0));
+    let px = in.uv * size;
+
+    // Mode 3: Orijinal Gemini "Nereden başlayalım?" pürüzsüz dithered mavi radyal arka planı
+    if (u.mode == 3u) {
+        let aspect = size.x / size.y;
+        // u.time burada yazma kutusunun dikey merkez UV koordinatını taşır
+        let glow_center = vec2<f32>(0.50, u.time);
+        var delta = in.uv - glow_center;
+        delta.x *= aspect * 0.76; // Yatayda yazma kutusunu saran yumuşak elips
+
+        // Yavaşça açılan (gentle expand) yarıçap
+        let expand = mix(0.68, 1.0, u.energy);
+        let dist = length(delta) / expand;
+
+        // Çift Gaussian: merkezde derin safir/kobalt, dışa doğru yumuşak gece laciverti
+        let core_falloff = exp(-dist * dist * 5.8);
+        let outer_falloff = exp(-dist * dist * 2.15);
+
+        // Ekran kenarlarına yaklaşırken sıfıra pürüzsüz sönümleme
+        let edge_vignette = smoothstep(0.95, 0.25, dist);
+
+        // Orijinal Gemini ekran görüntüsündeki derin lacivert-mavi atmosfer renkleri
+        let deep_cobalt = vec3<f32>(0.085, 0.165, 0.420);
+        let midnight_navy = vec3<f32>(0.038, 0.072, 0.205);
+        let royal_tint = vec3<f32>(0.120, 0.220, 0.520);
+
+        let radial_color = mix(midnight_navy, deep_cobalt, core_falloff) + royal_tint * (core_falloff * core_falloff * 0.35);
+        let intensity = (outer_falloff * 0.58 + core_falloff * 0.34) * edge_vignette * u.energy;
+
+        if (intensity < 0.002) {
+            discard;
+        }
+
+        // 8-bit banding'i tamamen kıran piksel bazlı IGN dithering (yalnızca görünür piksellerde)
+        let dither = ign_dither(in.clip_pos.xy) * smoothstep(0.002, 0.03, intensity);
+        let premul_rgb = max(radial_color * intensity + vec3<f32>(dither), vec3<f32>(0.0));
+        let alpha = clamp(intensity + dither * 0.5, 0.0, 0.85);
+        return vec4<f32>(premul_rgb, alpha);
+    }
+
+    let center = size * 0.5;
+    let rel = px - center;
+    let t = u.time;
+    let wave1 = sin(in.uv.x * 6.28318 * 0.95 - t * 0.95 + sin(in.uv.y * 3.2 + t * 0.55) * 0.35);
+    let wave2 = cos(in.uv.x * 6.28318 * 0.55 + t * 0.70 - in.uv.y * 1.8);
+    let palette_pos = in.uv.x * 0.45 + wave1 * 0.12 + wave2 * 0.08 + t * 0.07;
+    let base_rgb = gemini_subtle_palette(palette_pos);
+    let shimmer = 0.92 + 0.08 * sin(in.uv.x * 9.0 - t * 1.9 + wave2 * 1.2);
+    let rgb = base_rgb * shimmer;
+
+    var alpha: f32 = 0.0;
+    let light_attenuation = select(1.0, 0.72, u.is_light != 0u);
+
+    if (u.mode == 0u) {
+        // Quad, yazma kutusunun her kenarından 24 px dışarı taşırılır.
+        // Hem SDF dış sönümlemesi (d >= 14 px -> 0.0) hem de quad kenar penceresi
+        // (kenardan 6..12 px içeride 0.0) ile köşeli çerçeve oluşumu matematiksel olarak imkansızdır.
+        let pad = 24.0;
+        let half_box = max(center - vec2<f32>(pad, pad), vec2<f32>(4.0, 4.0));
+        let radius = min(u.corner_radius, min(half_box.x, half_box.y));
+        let d = sd_rounded_box(rel, half_box, radius);
+
+        let quad_edge_dist = min(min(px.x, size.x - px.x), min(px.y, size.y - px.y));
+        let quad_window = smoothstep(6.0, 12.0, quad_edge_dist);
+
+        let outer_window = smoothstep(14.0, 0.0, d);
+        let hairline_env = smoothstep(5.0, 0.0, abs(d));
+
+        // İç öpücük (inner_kiss) YALNIZCA d < 0 (kutu içi) piksellerle kesin olarak sınırlıdır!
+        let inside_only = smoothstep(0.5, -0.5, d);
+        let inner_band = smoothstep(-7.0, 0.0, d) * inside_only;
+
+        let crisp_hairline = exp(-abs(d) * 1.55) * 0.54 * hairline_env;
+        let soft_halo = exp(-max(d, 0.0) * 0.38) * outer_window * outer_window * 0.20;
+        let inner_kiss = exp(-max(-d, 0.0) * 0.40) * inner_band * 0.05;
+
+        alpha = clamp(
+            (crisp_hairline + soft_halo + inner_kiss) * quad_window * u.energy * light_attenuation,
+            0.0,
+            0.70,
+        );
+    } else if (u.mode == 1u) {
+        let edge_fade = smoothstep(0.0, 0.15, in.uv.x) * smoothstep(1.0, 0.85, in.uv.x);
+        let bottom_cut = smoothstep(size.y, size.y * 0.15, px.y);
+        let top_core = exp(-px.y * 1.1) * 0.72;
+        let veil_wave = exp(-px.y * (0.20 + 0.04 * wave1)) * 0.22;
+        alpha = clamp((top_core + veil_wave) * edge_fade * bottom_cut * u.energy * light_attenuation, 0.0, 0.68);
+    } else {
+        let half_box = max(center - vec2<f32>(1.0, 1.0), vec2<f32>(2.0, 2.0));
+        let radius = min(u.corner_radius, min(half_box.x, half_box.y));
+        let d = sd_rounded_box(rel, half_box, radius);
+        let inside = smoothstep(1.0, -0.5, d);
+        let ribbon = 0.50 + 0.50 * sin((in.uv.x * 4.5 - t * 1.8) + in.uv.y * 2.0);
+        let edge_glow = exp(-abs(d) * 0.9) * 0.38;
+        alpha = clamp(inside * (0.18 + 0.26 * ribbon + edge_glow) * u.energy * light_attenuation, 0.0, 0.72);
+    }
+
+    // Kesin saydamlık koruması: parıltı eşiği altındaki tüm pikseller doğrudan discard edilir;
+    // arka plan #131314 rengine 1 ton bile dokunulmaz.
+    if (alpha < 0.002) {
+        discard;
+    }
+
+    let dither = ign_dither(in.clip_pos.xy) * smoothstep(0.002, 0.03, alpha);
+    return vec4<f32>(max(rgb * alpha + vec3<f32>(dither), vec3<f32>(0.0)), clamp(alpha, 0.0, 1.0));
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn luma_veil_sleeps_completely_when_idle() {
+        let mut ctrl = LumaVeilController::new();
+        assert!(ctrl.step(1.0 / 60.0, true, false, 1.0, false));
+        for _ in 0..30 {
+            assert!(ctrl.step(1.0 / 60.0, true, false, 1.0, false));
+        }
+        assert!(ctrl.is_awake());
+
+        let mut settled = false;
+        for _ in 0..300 {
+            if !ctrl.step(1.0 / 60.0, false, false, 1.0, false) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "LumaVeil boşta yeniden çizim istemeyi durdurmalıdır");
+        assert!(!ctrl.is_awake(), "LumaVeil boşta tamamen uyumalıdır");
+    }
+
+    #[test]
+    fn welcome_glow_opens_smoothly_and_sleeps_at_one() {
+        let mut glow = WelcomeGlowController::new();
+        assert!(glow.step(1.0 / 60.0, true, false));
+        let mut settled = false;
+        for _ in 0..180 {
+            if !glow.step(1.0 / 60.0, true, false) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled);
+        assert!((glow.eased() - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn composer_border_alpha_is_exact_zero_outside_glow_band() {
+        let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+            let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        // Kutu dışındaki d >= 14.0 piksellerinde inner_kiss, soft_halo ve crisp_hairline tam 0.0 olmalı
+        for d in [14.0_f32, 16.0, 20.0, 24.0] {
+            let outer_window = smoothstep(14.0, 0.0, d);
+            let hairline_env = smoothstep(5.0, 0.0, d.abs());
+            let inside_only = smoothstep(0.5, -0.5, d);
+            let inner_band = smoothstep(-7.0, 0.0, d) * inside_only;
+            let crisp_hairline = (-d.abs() * 1.55).exp() * 0.54 * hairline_env;
+            let soft_halo = (-d.max(0.0) * 0.38).exp() * outer_window * outer_window * 0.20;
+            let inner_kiss = (-(-d).max(0.0) * 0.40).exp() * inner_band * 0.05;
+            let total = crisp_hairline + soft_halo + inner_kiss;
+            assert_eq!(total, 0.0, "d={d} noktasında dış parıltı tam 0.0 olmalı");
+        }
+    }
+}
