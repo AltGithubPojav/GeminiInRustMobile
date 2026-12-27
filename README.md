@@ -3,9 +3,9 @@
 
 A fast, lightweight, privacy-focused **Google Gemini** desktop client for Windows, built with **Rust** and **WebView2**.
 
-[![Release](https://img.shields.io/github/v/release/TURKIYE0ADAMDIR/GeminiInRust?style=flat-square)](https://github.com/TURKIYE0ADAMDIR/GeminiInRust/releases)
+[![Release](https://img.shields.io/github/v/release/MICA-IR/GeminiInRust?style=flat-square)](https://github.com/MICA-IR/GeminiInRust/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square)](https://github.com/TURKIYE0ADAMDIR/GeminiInRust/releases)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square)](https://github.com/MICA-IR/GeminiInRust/releases)
 
 ---
 
@@ -28,7 +28,7 @@ Most desktop AI wrappers ship a bloated Electron bundle that eats hundreds of me
 
 ## 📥 Download & Run
 
-1. Go to the [**Releases**](https://github.com/TURKIYE0ADAMDIR/GeminiInRust/releases) page.
+1. Go to the [**Releases**](https://github.com/MICA-IR/GeminiInRust/releases) page.
 2. Download `gemini-desktop-windows-x64.zip` (and optionally verify it with `SHA256SUMS.txt`).
 3. Extract the archive and run `gemini-desktop.exe`.
 
@@ -37,6 +37,6 @@ Most desktop AI wrappers ship a bloated Electron bundle that eats hundreds of me
 ## 🛠️ Build from Source
 
 ```bash
-git clone [https://github.com/TURKIYE0ADAMDIR/GeminiInRust.git](https://github.com/TURKIYE0ADAMDIR/GeminiInRust.git)
+git clone [https://github.com/MICA-IR/GeminiInRust.git](https://github.com/MICA-IR/GeminiInRust.git)
 cd GeminiInRust
 cargo build --release
