@@ -209,12 +209,18 @@ pub fn tr_lower(input: &str) -> String {
 }
 
 /// Sohbet 3-nokta bağlam menüsü veya sistem/hesap menüsü eylemlerini tespit eden kesin kara liste.
+///
+/// ÖNEMLİ: Gerçek Gemini model açıklamaları (ör. `"Günlük işlerde yardım"`, `"Help with everyday tasks"`)
+/// içinde geçen `"yardım"` / `"help"` kelimelerini yanlışlıkla engellememek için tam ifade eşleşmesi kullanır.
 pub fn is_disallowed_model_action(text: &str) -> bool {
     let norm = tr_lower(text.trim());
-    if norm.is_empty() {
+    if norm.is_empty() || norm.contains('@') {
         return true;
     }
-    const EXACT_OR_PHRASE_BLACKLIST: &[&str] = &[
+    if norm.starts_with("google hesabı") || norm.starts_with("google account") {
+        return true;
+    }
+    const EXACT_BLACKLIST: &[&str] = &[
         "paylaş",
         "sabitle",
         "sabitlemeyi kaldır",
@@ -236,12 +242,23 @@ pub fn is_disallowed_model_action(text: &str) -> bool {
         "mark as read",
         "copy link",
         "report",
+        "поделиться",
+        "закрепить",
+        "открепить",
+        "переименовать",
+        "удалить",
+        "удалить чат",
+        "отметить как непрочитанное",
         "etkinlik",
         "activity",
         "ayarlar",
         "settings",
         "yardım",
+        "yardım merkezi",
         "help",
+        "help center",
+        "справка",
+        "помощь",
         "gizlilik",
         "privacy",
         "oturumu kapat",
@@ -255,14 +272,15 @@ pub fn is_disallowed_model_action(text: &str) -> bool {
         "diğer yüklemeler",
         "diğer araçlar",
         "google'da ara",
+        "ekranı paylaş",
+        "share screen",
+        "поделиться экраном",
         "google hesabı",
         "google account",
         "kullanım sınırları",
         "aboneliği yönetin",
     ];
-    EXACT_OR_PHRASE_BLACKLIST.iter().any(|bad| {
-        norm == *bad || norm.starts_with(&format!("{bad} ")) || norm.ends_with(&format!(" {bad}"))
-    })
+    EXACT_BLACKLIST.contains(&norm.as_str())
 }
 
 /// Model seçici etiketi olarak kabul edilebilir geçerli bir kısa model adı mı?
@@ -277,7 +295,7 @@ pub fn is_valid_model_label(label: &str) -> bool {
     !is_disallowed_model_action(trimmed)
 }
 
-/// Gelen canlı model listesini sohbet bağlam menüsü sızıntılarına ve bozuk tekrarlı
+    /// Gelen canlı model listesini sohbet bağlam menüsü sızıntılarına ve bozuk tekrarlı
 /// (`title == subtitle`) öğelere karşı doğrular.
 /// Eğer listedeki HERHANGİ bir öğe sohbet/sistem eylemi içeriyorsa TÜM menüyü reddeder (`Vec::new()`).
 pub fn sanitize_live_models(models: Vec<LiveModelOption>) -> Vec<LiveModelOption> {
@@ -303,8 +321,9 @@ pub fn sanitize_live_models(models: Vec<LiveModelOption>) -> Vec<LiveModelOption
         if title.is_empty() || short_name.is_empty() || !is_valid_model_label(short_name) {
             continue;
         }
-        // Başlık ile alt açıklamanın birebir aynı olduğu (ör. "Paylaş / Paylaş") bozuk öğeleri ele
-        if subtitle.is_empty() || tr_lower(title) == tr_lower(subtitle) {
+        // Başlık ile alt açıklamanın birebir aynı olduğu (ör. "Paylaş / Paylaş") bozuk öğeleri ele;
+        // ancak tek satırlı geçerli model adlarına (subtitle boş) izin ver.
+        if !subtitle.is_empty() && tr_lower(title) == tr_lower(subtitle) {
             continue;
         }
         m.title = title.to_owned();
@@ -420,11 +439,44 @@ pub enum ThinkingLevel {
 }
 
 impl ThinkingLevel {
-    pub fn title_tr(self) -> &'static str {
+    pub fn as_key(self) -> &'static str {
         match self {
-            Self::Low => "Düşük",
-            Self::Medium => "Orta",
-            Self::High => "Yüksek",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn from_detected_text(raw: &str) -> Option<Self> {
+        let norm = tr_lower(raw.trim());
+        if norm.is_empty() {
+            return None;
+        }
+        if norm == "low"
+            || norm.contains("düşük")
+            || norm.contains("dusuk")
+            || norm.contains("низк")
+            || norm.contains("fast and efficient")
+            || norm.contains("hızlı ve verimli")
+        {
+            Some(Self::Low)
+        } else if norm == "medium"
+            || norm.contains("orta")
+            || norm.contains("средн")
+            || norm.contains("balanced")
+            || norm.contains("dengeli")
+        {
+            Some(Self::Medium)
+        } else if norm == "high"
+            || norm.contains("yüksek")
+            || norm.contains("yuksek")
+            || norm.contains("высок")
+            || norm.contains("extra thorough")
+            || norm.contains("ekstra kapsamlı")
+        {
+            Some(Self::High)
+        } else {
+            None
         }
     }
 
@@ -824,13 +876,21 @@ mod tests {
         }];
         assert!(sanitize_live_models(duplicate_sub).is_empty());
 
-        // Gerçek Gemini modelleri eksiksiz geçmeli
+        // Gerçek Gemini modelleri ("Günlük işlerde yardım" / Helium dahil) eksiksiz geçmeli
         let real_models = vec![
             LiveModelOption {
                 id: "otomatik".into(),
                 short_name: "Otomatik".into(),
                 title: "Otomatik".into(),
                 subtitle: "İhtiyaçlarınıza uyum sağlar".into(),
+                selected: false,
+                locked: false,
+            },
+            LiveModelOption {
+                id: "helium".into(),
+                short_name: "Helium".into(),
+                title: "Günlük işlerde yardım".into(),
+                subtitle: "Helium".into(),
                 selected: false,
                 locked: false,
             },
@@ -852,9 +912,15 @@ mod tests {
             },
         ];
         let sanitized = sanitize_live_models(real_models);
-        assert_eq!(sanitized.len(), 3);
-        assert_eq!(sanitized[1].short_name, "Neon");
+        assert_eq!(sanitized.len(), 4);
+        assert_eq!(sanitized[1].short_name, "Helium");
+        assert_eq!(sanitized[2].short_name, "Neon");
         assert!(is_valid_model_label("Neon"));
+        assert!(is_valid_model_label("Helium"));
+        assert!(!is_disallowed_model_action("Günlük işlerde yardım"));
+        assert!(!is_disallowed_model_action("Help with everyday tasks"));
+        assert!(is_disallowed_model_action("Yardım"));
+        assert!(is_disallowed_model_action("Help"));
     }
 
     #[test]

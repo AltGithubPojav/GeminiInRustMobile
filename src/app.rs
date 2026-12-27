@@ -5,7 +5,7 @@
 use crate::backend::media_loader::{decode_data_uri, encode_rgba_to_png, MediaEvent, MediaLoader};
 use crate::backend::session::{
     is_valid_model_label, sanitize_live_models, AppDirectories, AppSettings, ChatColumnWidth,
-    CookieVault, LiveModelOption, StreamRevealSpeed, SubscriptionTier, UserProfile,
+    CookieVault, LiveModelOption, StreamRevealSpeed, SubscriptionTier, ThinkingLevel, UserProfile,
 };
 use crate::backend::webview_bridge::{
     BridgeCommand, BridgeEvent, BridgeStatus, UploadAttachmentPayload, WebViewBridge,
@@ -18,7 +18,7 @@ use crate::state::chat_state::ChatState;
 use crate::ui::chat_view::{render_chat_view, render_lightbox, ChatViewAction, LightboxState};
 use crate::ui::composer::{
     render_composer, render_composer_popovers, render_drag_drop_overlay, ComposerAction,
-    ComposerUiState,
+    ComposerUiState, ModelsUiStatus,
 };
 use crate::ui::luma_veil::{
     init_gpu_pipeline, LumaVeilController, LumaVeilMode, WelcomeGlowController,
@@ -33,10 +33,10 @@ use crate::ui::theme::{
 use crate::utils::i18n::{
     fmt_app_security_summary, fmt_cache_cleared, fmt_cache_history_summary, fmt_clear_error,
     fmt_folder_open_error, fmt_font_scale, fmt_location_line, fmt_model_selected,
-    fmt_photos_added, fmt_plan_badge, fmt_purge_all_success, fmt_save_error,
-    fmt_thinking_level_selected, fmt_webview_offline, fmt_webview_unavailable_prompt,
-    hotkey_active_status, hotkey_conflict_message, hotkey_reserved_message, t, Lang,
-    LanguagePreference, TextKey,
+    fmt_model_switch_failed, fmt_photos_added, fmt_plan_badge, fmt_purge_all_success,
+    fmt_save_error, fmt_thinking_level_selected, fmt_thinking_switch_failed, fmt_webview_offline,
+    fmt_webview_unavailable_prompt, hotkey_active_status, hotkey_conflict_message,
+    hotkey_reserved_message, t, Lang, LanguagePreference, TextKey,
 };
 use crate::utils::perf::{FrameActivity, FrameGovernor, RepaintMode, SpringValue, ViewTransition};
 use crate::utils::privacy::{is_safe_external_url, sanitize_filename, scrub};
@@ -86,6 +86,13 @@ impl SettingsTab {
     }
 }
 
+enum ModelsSyncState {
+    Idle,
+    Syncing(Instant),
+    Ready,
+    Failed(String),
+}
+
 struct ToastMessage {
     text: String,
     is_error: bool,
@@ -128,13 +135,18 @@ pub struct GeminiDesktopApp {
     synced_cookie_count: usize,
     media_loader: MediaLoader,
 
-    // Canlı kullanıcı profili & dinamik canlı model listesi
+    // Canlı kullanıcı profili & teyitli dinamik model / düşünme düzeyi durumu
     user_profile: Option<UserProfile>,
     avatar_attachment_id: Option<AttachmentId>,
     avatar_url_loaded: Option<String>,
     avatar_texture: Option<TextureHandle>,
     live_models: Vec<LiveModelOption>,
     active_model_name: String,
+    models_sync_state: ModelsSyncState,
+    thinking_level_available: bool,
+    next_control_request_id: u64,
+    pending_model_switch: Option<(u64, String, Instant)>,
+    pending_thinking_switch: Option<(u64, ThinkingLevel, Instant)>,
 
     // Sohbet & arayüz durumları
     chat: ChatState,
@@ -273,6 +285,11 @@ impl GeminiDesktopApp {
             avatar_texture: None,
             live_models: Vec::new(),
             active_model_name,
+            models_sync_state: ModelsSyncState::Idle,
+            thinking_level_available: true,
+            next_control_request_id: 0,
+            pending_model_switch: None,
+            pending_thinking_switch: None,
             chat,
             attachments: AttachmentRegistry::new(),
             md_cache: MarkdownRenderCache::default(),
@@ -726,12 +743,17 @@ impl GeminiDesktopApp {
                     if prev != status {
                         match &status {
                             BridgeStatus::Authenticated => {
+                                self.models_sync_state = ModelsSyncState::Syncing(Instant::now());
+                                self.chat.reset_pagination_state();
                                 self.bridge.send(BridgeCommand::SyncAll);
+                                self.bridge.send(BridgeCommand::RefreshModels);
                             }
                             BridgeStatus::AuthRequired => {
+                                self.models_sync_state = ModelsSyncState::Idle;
                                 self.show_toast(t(self.lang, TextKey::ToastAuthRequired), false);
                             }
                             BridgeStatus::Unavailable(err) => {
+                                self.models_sync_state = ModelsSyncState::Failed(err.clone());
                                 self.show_toast(fmt_webview_offline(self.lang, err), true);
                             }
                             _ => {}
@@ -801,9 +823,25 @@ impl GeminiDesktopApp {
                 BridgeEvent::StreamError { turn_id, reason } => {
                     self.chat.fail_active_stream(turn_id, reason);
                 }
-                BridgeEvent::ConversationsSynced(items) => {
+                BridgeEvent::ConversationsSynced { items, has_more } => {
                     self.chat.merge_remote_conversations(items);
+                    self.chat.has_more_conversations = has_more;
                     self.save_history();
+                }
+                BridgeEvent::ConversationsPageLoaded {
+                    request_id,
+                    items,
+                    added_count,
+                    has_more,
+                } => {
+                    if self.chat.accept_more_conversations_page(
+                        request_id,
+                        items,
+                        added_count,
+                        has_more,
+                    ) {
+                        self.save_history();
+                    }
                 }
                 BridgeEvent::ConversationLoaded {
                     request_id,
@@ -849,6 +887,8 @@ impl GeminiDesktopApp {
                 BridgeEvent::ModelsSynced {
                     active_model,
                     models,
+                    thinking_level,
+                    thinking_available,
                 } => {
                     let clean_models = sanitize_live_models(models);
                     // Bağlam menüsü (Paylaş/Sabitle/Sil vb.) sızdıysa mevcut geçerli model listesini koru!
@@ -856,10 +896,132 @@ impl GeminiDesktopApp {
                         continue;
                     }
                     self.live_models = clean_models;
+                    self.models_sync_state = ModelsSyncState::Ready;
+                    self.thinking_level_available = thinking_available;
                     if is_valid_model_label(&active_model) {
                         self.active_model_name = active_model.clone();
                         self.settings.selected_model_name = active_model;
+                    }
+                    if let Some(real_lvl) = thinking_level {
+                        self.settings.thinking_level = real_lvl;
+                    }
+                    self.save_settings();
+                }
+                BridgeEvent::ModelsSyncFailed {
+                    reason,
+                    active_model,
+                } => {
+                    if let Some(act) = active_model {
+                        if is_valid_model_label(&act) {
+                            self.active_model_name = act.clone();
+                            self.settings.selected_model_name = act;
+                            self.save_settings();
+                        }
+                    }
+                    if self.live_models.is_empty() {
+                        self.models_sync_state = ModelsSyncState::Failed(reason.clone());
+                    } else {
+                        self.models_sync_state = ModelsSyncState::Ready;
+                    }
+                    if self.composer_ui.model_menu_open {
+                        self.show_toast(reason, true);
+                    }
+                }
+                BridgeEvent::ModelSelectionVerified {
+                    request_id,
+                    requested_model,
+                    actual_model,
+                    succeeded,
+                    models,
+                    thinking_level,
+                    thinking_available,
+                    reason,
+                } => {
+                    // Eskimiş (stale) model değiştirme yanıtını yoksay
+                    if let Some((pending_id, _, _)) = &self.pending_model_switch {
+                        if request_id != 0 && request_id != *pending_id {
+                            continue;
+                        }
+                    }
+                    self.pending_model_switch = None;
+
+                    let clean_models = sanitize_live_models(models);
+                    if !clean_models.is_empty() {
+                        self.live_models = clean_models;
+                        self.models_sync_state = ModelsSyncState::Ready;
+                    }
+                    self.thinking_level_available = thinking_available;
+                    if let Some(real_lvl) = thinking_level {
+                        self.settings.thinking_level = real_lvl;
+                    }
+
+                    // Yalnızca WebView2 DOM'undan geri okunan gerçek aktif modeli yansıt
+                    if is_valid_model_label(&actual_model) {
+                        self.active_model_name = actual_model.clone();
+                        self.settings.selected_model_name = actual_model.clone();
+                        for m in &mut self.live_models {
+                            m.selected = m.short_name.eq_ignore_ascii_case(&actual_model);
+                        }
+                    }
+                    self.save_settings();
+
+                    if succeeded {
+                        let verified_name = if self.active_model_name.is_empty() {
+                            requested_model
+                        } else {
+                            self.active_model_name.clone()
+                        };
+                        self.show_toast(fmt_model_selected(self.lang, &verified_name), false);
+                    } else {
+                        let fallback_msg = fmt_model_switch_failed(
+                            self.lang,
+                            &requested_model,
+                            &self.active_model_name,
+                        );
+                        let msg = match reason {
+                            Some(r) if !r.trim().is_empty() => format!("{fallback_msg} ({r})"),
+                            _ => fallback_msg,
+                        };
+                        self.show_toast(msg, true);
+                    }
+                }
+                BridgeEvent::ThinkingLevelVerified {
+                    request_id,
+                    requested_level,
+                    actual_level,
+                    succeeded,
+                    reason,
+                } => {
+                    if let Some((pending_id, _, _)) = &self.pending_thinking_switch {
+                        if request_id != 0 && request_id != *pending_id {
+                            continue;
+                        }
+                    }
+                    self.pending_thinking_switch = None;
+
+                    if let Some(real_lvl) = actual_level {
+                        self.settings.thinking_level = real_lvl;
                         self.save_settings();
+                    }
+
+                    if succeeded {
+                        let shown = actual_level.unwrap_or(requested_level);
+                        self.show_toast(
+                            fmt_thinking_level_selected(self.lang, shown.title(self.lang)),
+                            false,
+                        );
+                    } else {
+                        let actual_label = actual_level.map(|l| l.title(self.lang));
+                        let base = fmt_thinking_switch_failed(
+                            self.lang,
+                            requested_level.title(self.lang),
+                            actual_label,
+                        );
+                        let msg = match reason {
+                            Some(r) if !r.trim().is_empty() => format!("{base} ({r})"),
+                            _ => base,
+                        };
+                        self.show_toast(msg, true);
                     }
                 }
                 BridgeEvent::MediaFetchSuccess {
@@ -891,6 +1053,11 @@ impl GeminiDesktopApp {
                     self.avatar_attachment_id = None;
                     self.live_models.clear();
                     self.active_model_name.clear();
+                    self.models_sync_state = ModelsSyncState::Idle;
+                    self.pending_model_switch = None;
+                    self.pending_thinking_switch = None;
+                    self.thinking_level_available = true;
+                    self.chat.reset_pagination_state();
                     self.synced_cookie_count = 0;
                     self.show_toast(t(self.lang, TextKey::ToastSignedOutCleaned), false);
                 }
@@ -2580,7 +2747,7 @@ impl eframe::App for GeminiDesktopApp {
             }
         }
 
-        // Geçmiş sohbet yüklemesi zaman aşımına uğradıysa otomatik yeniden dene / güvenli kurtarmaya geç
+        // Geçmiş sohbet yüklemesi, sayfalama ve model/düşünme teyidi zaman aşımı korumaları
         if let Some((new_req_id, rid, force_navigate)) = self
             .chat
             .check_load_timeout(6.5, t(self.lang, TextKey::HistoryTimeoutError))
@@ -2590,6 +2757,54 @@ impl eframe::App for GeminiDesktopApp {
                 remote_id: rid,
                 force_navigate,
             });
+        }
+        self.chat.check_load_more_timeout(8.0);
+
+        if let ModelsSyncState::Syncing(started) = self.models_sync_state {
+            if started.elapsed().as_secs_f32() >= 10.0 {
+                let status_tag = match &self.bridge_status {
+                    BridgeStatus::Authenticated => "auth_ok",
+                    BridgeStatus::AuthRequired => "auth_req",
+                    BridgeStatus::Connecting => "connecting",
+                    BridgeStatus::Starting => "starting",
+                    BridgeStatus::Unavailable(_) => "unavailable",
+                };
+                let timeout_diag = match self.lang {
+                    Lang::Tr => format!(
+                        "stage=timeout (10s) bridge={status_tag} — WebView2 yanıt vermedi"
+                    ),
+                    Lang::En => format!(
+                        "stage=timeout (10s) bridge={status_tag} — WebView2 did not respond"
+                    ),
+                    Lang::Ru => format!(
+                        "stage=timeout (10s) bridge={status_tag} — WebView2 не ответил"
+                    ),
+                };
+                self.models_sync_state = ModelsSyncState::Failed(timeout_diag);
+            }
+        }
+        if let Some((_, requested, started)) = &self.pending_model_switch {
+            if started.elapsed().as_secs_f32() >= 7.0 {
+                let req = requested.clone();
+                self.pending_model_switch = None;
+                self.show_toast(
+                    fmt_model_switch_failed(self.lang, &req, &self.active_model_name),
+                    true,
+                );
+            }
+        }
+        if let Some((_, req_lvl, started)) = self.pending_thinking_switch {
+            if started.elapsed().as_secs_f32() >= 7.0 {
+                self.pending_thinking_switch = None;
+                self.show_toast(
+                    fmt_thinking_switch_failed(
+                        self.lang,
+                        req_lvl.title(self.lang),
+                        Some(self.settings.thinking_level.title(self.lang)),
+                    ),
+                    true,
+                );
+            }
         }
 
         let active_conv = self.chat.active_conversation();
@@ -2715,6 +2930,22 @@ impl eframe::App for GeminiDesktopApp {
 
                             ui.add_space(26.0);
 
+                            let models_status = ModelsUiStatus {
+                                syncing: matches!(
+                                    self.models_sync_state,
+                                    ModelsSyncState::Syncing(_)
+                                ),
+                                sync_error: match &self.models_sync_state {
+                                    ModelsSyncState::Failed(msg) => Some(msg.as_str()),
+                                    _ => None,
+                                },
+                                switching_model: self
+                                    .pending_model_switch
+                                    .as_ref()
+                                    .map(|(_, name, _)| name.as_str()),
+                                switching_thinking: self.pending_thinking_switch.is_some(),
+                                thinking_available: self.thinking_level_available,
+                            };
                             let res = render_composer(
                                 ui,
                                 &mut self.chat.composer_text,
@@ -2722,6 +2953,7 @@ impl eframe::App for GeminiDesktopApp {
                                 &self.attachments,
                                 &mut self.composer_ui,
                                 &self.active_model_name,
+                                models_status,
                                 col_max_w,
                                 is_generating,
                                 self.settings.send_on_enter,
@@ -2776,6 +3008,22 @@ impl eframe::App for GeminiDesktopApp {
                                 }),
                         )
                         .show(ui, |ui| {
+                            let models_status = ModelsUiStatus {
+                                syncing: matches!(
+                                    self.models_sync_state,
+                                    ModelsSyncState::Syncing(_)
+                                ),
+                                sync_error: match &self.models_sync_state {
+                                    ModelsSyncState::Failed(msg) => Some(msg.as_str()),
+                                    _ => None,
+                                },
+                                switching_model: self
+                                    .pending_model_switch
+                                    .as_ref()
+                                    .map(|(_, name, _)| name.as_str()),
+                                switching_thinking: self.pending_thinking_switch.is_some(),
+                                thinking_available: self.thinking_level_available,
+                            };
                             let res = render_composer(
                                 ui,
                                 &mut self.chat.composer_text,
@@ -2783,6 +3031,7 @@ impl eframe::App for GeminiDesktopApp {
                                 &self.attachments,
                                 &mut self.composer_ui,
                                 &self.active_model_name,
+                                models_status,
                                 col_max_w,
                                 is_generating,
                                 self.settings.send_on_enter,
@@ -2823,12 +3072,26 @@ impl eframe::App for GeminiDesktopApp {
 
         // 3. Composer açılır menüleri (Lightbox açıkken gizli)
         if !lightbox_open && !self.show_settings {
+            let models_status = ModelsUiStatus {
+                syncing: matches!(self.models_sync_state, ModelsSyncState::Syncing(_)),
+                sync_error: match &self.models_sync_state {
+                    ModelsSyncState::Failed(msg) => Some(msg.as_str()),
+                    _ => None,
+                },
+                switching_model: self
+                    .pending_model_switch
+                    .as_ref()
+                    .map(|(_, name, _)| name.as_str()),
+                switching_thinking: self.pending_thinking_switch.is_some(),
+                thinking_available: self.thinking_level_available,
+            };
             render_composer_popovers(
                 &ctx,
                 &mut self.composer_ui,
                 &self.live_models,
                 &self.active_model_name,
                 self.settings.thinking_level,
+                models_status,
                 self.lang,
                 &self.colors,
                 self.typo,
@@ -2868,6 +3131,12 @@ impl eframe::App for GeminiDesktopApp {
                     self.chat.begin_delete_conversation(&id);
                     ctx.request_repaint();
                 }
+                SidebarAction::LoadMoreConversations => {
+                    if let Some(request_id) = self.chat.begin_load_more_conversations() {
+                        self.bridge
+                            .send(BridgeCommand::LoadMoreConversations { request_id });
+                    }
+                }
                 SidebarAction::OpenSettings => {
                     self.show_settings = true;
                 }
@@ -2876,7 +3145,10 @@ impl eframe::App for GeminiDesktopApp {
                     self.bridge.send(BridgeCommand::SetAuthWindowVisible(next));
                 }
                 SidebarAction::SyncAll => {
+                    self.chat.reset_pagination_state();
+                    self.models_sync_state = ModelsSyncState::Syncing(Instant::now());
                     self.bridge.send(BridgeCommand::SyncAll);
+                    self.bridge.send(BridgeCommand::RefreshModels);
                     self.show_toast(t(self.lang, TextKey::ToastSyncingAll), false);
                 }
                 SidebarAction::CollapseSidebar => self.toggle_sidebar(),
@@ -2913,29 +3185,26 @@ impl eframe::App for GeminiDesktopApp {
                     self.lightbox = Some(LightboxState::open(attachments, selected));
                 }
                 ComposerAction::SelectLiveModel(model_name) => {
-                    self.active_model_name = model_name.clone();
-                    self.settings.selected_model_name = model_name.clone();
-                    for m in &mut self.live_models {
-                        m.selected = m.short_name.eq_ignore_ascii_case(&model_name);
-                    }
-                    self.save_settings();
+                    // Körü körüne güncelleme yok: WebView2 DOM teyidi (readback) beklenir!
+                    self.next_control_request_id = self.next_control_request_id.wrapping_add(1);
+                    let request_id = self.next_control_request_id;
+                    self.pending_model_switch = Some((request_id, model_name.clone(), Instant::now()));
                     self.bridge.send(BridgeCommand::SelectModel {
-                        model_name: model_name.clone(),
+                        request_id,
+                        model_name,
                     });
-                    self.show_toast(fmt_model_selected(self.lang, &model_name), false);
                 }
                 ComposerAction::SelectThinkingLevel(level) => {
-                    self.settings.thinking_level = level;
-                    self.save_settings();
+                    // Körü körüne güncelleme yok: WebView2 alt menü teyidi (readback) beklenir!
+                    self.next_control_request_id = self.next_control_request_id.wrapping_add(1);
+                    let request_id = self.next_control_request_id;
+                    self.pending_thinking_switch = Some((request_id, level, Instant::now()));
                     self.bridge
-                        .send(BridgeCommand::SelectThinkingLevel { level });
-                    self.show_toast(
-                        fmt_thinking_level_selected(self.lang, level.title(self.lang)),
-                        false,
-                    );
+                        .send(BridgeCommand::SelectThinkingLevel { request_id, level });
                 }
                 ComposerAction::RefreshLiveModels => {
-                    self.bridge.send(BridgeCommand::SyncAll);
+                    self.models_sync_state = ModelsSyncState::Syncing(Instant::now());
+                    self.bridge.send(BridgeCommand::RefreshModels);
                 }
             }
         }
@@ -3036,7 +3305,12 @@ impl eframe::App for GeminiDesktopApp {
             springs_animating: springs_animating
                 || self.view_transition.is_active()
                 || self.chat.has_deleting_conversations(),
-            media_spinners_active: self.attachments.any_loading(),
+            media_spinners_active: self.attachments.any_loading()
+                || self.chat.loading_more_conversations
+                || self.pending_model_switch.is_some()
+                || self.pending_thinking_switch.is_some()
+                || (self.composer_ui.model_menu_open
+                    && matches!(self.models_sync_state, ModelsSyncState::Syncing(_))),
             toast_active: toast_active || self.md_cache.any_copy_feedback_active(),
         };
         self.frame_governor.end_frame(&ctx, activity);

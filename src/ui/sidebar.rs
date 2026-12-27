@@ -25,6 +25,7 @@ pub enum SidebarAction {
     SelectConversation(String),
     TogglePin(String),
     DeleteConversation(String),
+    LoadMoreConversations,
     OpenSettings,
     ToggleAuthWindow,
     SyncAll,
@@ -247,12 +248,12 @@ pub fn render_sidebar(
             ThemeMode::Light => (colors.on_surface, Color32::BLACK),
         };
 
-        ScrollArea::vertical()
+        let mut visible_count = 0usize;
+        let scroll_out = ScrollArea::vertical()
             .id_salt("sidebar_conversation_list")
             .max_height(list_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let mut visible_count = 0usize;
                 let row_w = ui.available_width();
 
                 for conv in &chat.conversations {
@@ -407,8 +408,51 @@ pub fn render_sidebar(
                             colors.on_surface_muted,
                         ));
                     });
+                } else if !ui_state.pinned_only && query.is_empty() {
+                    if chat.loading_more_conversations {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(14.0);
+                            ui.add(egui::Spinner::new().size(14.0).color(colors.primary));
+                            ui.add_space(6.0);
+                            ui.label(typo.text(
+                                TextRole::LabelSmall,
+                                t(lang, TextKey::LoadingOlderChats),
+                                colors.on_surface_muted,
+                            ));
+                        });
+                        ui.add_space(8.0);
+                    } else if !chat.has_more_conversations && visible_count >= 20 {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(14.0);
+                            ui.label(typo.text(
+                                TextRole::LabelSmall,
+                                t(lang, TextKey::NoMoreOlderChats),
+                                colors.on_surface_muted,
+                            ));
+                        });
+                        ui.add_space(6.0);
+                    }
                 }
             });
+
+        // Sonsuz kaydırma (infinite scroll): kullanıcı liste sonuna yaklaştıkça eski sohbetleri iste
+        if matches!(bridge_status, BridgeStatus::Authenticated)
+            && !ui_state.pinned_only
+            && query.is_empty()
+            && visible_count > 0
+            && !chat.loading_more_conversations
+            && chat.has_more_conversations
+        {
+            let max_scroll =
+                (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+            let near_bottom =
+                max_scroll > 12.0 && (max_scroll - scroll_out.state.clamped_offset().y) <= 72.0;
+            if near_bottom {
+                actions.push(SidebarAction::LoadMoreConversations);
+            }
+        }
 
         // 5. Sol alt köşe: Gerçek kullanıcı adı, yuvarlak profil fotoğrafı, abonelik planı + Ayarlar dişlisi
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {

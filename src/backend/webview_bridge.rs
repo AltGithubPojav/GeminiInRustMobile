@@ -72,10 +72,16 @@ pub enum BridgeCommand {
         remote_id: String,
         force_navigate: bool,
     },
+    LoadMoreConversations {
+        request_id: u64,
+    },
+    RefreshModels,
     SelectModel {
+        request_id: u64,
         model_name: String,
     },
     SelectThinkingLevel {
+        request_id: u64,
         level: ThinkingLevel,
     },
     SyncAll,
@@ -121,7 +127,16 @@ pub enum BridgeEvent {
         remote_id: String,
         title: Option<String>,
     },
-    ConversationsSynced(Vec<RemoteConversationItem>),
+    ConversationsSynced {
+        items: Vec<RemoteConversationItem>,
+        has_more: bool,
+    },
+    ConversationsPageLoaded {
+        request_id: u64,
+        items: Vec<RemoteConversationItem>,
+        added_count: usize,
+        has_more: bool,
+    },
     ConversationLoaded {
         request_id: u64,
         remote_id: String,
@@ -137,6 +152,29 @@ pub enum BridgeEvent {
     ModelsSynced {
         active_model: String,
         models: Vec<LiveModelOption>,
+        thinking_level: Option<ThinkingLevel>,
+        thinking_available: bool,
+    },
+    ModelsSyncFailed {
+        reason: String,
+        active_model: Option<String>,
+    },
+    ModelSelectionVerified {
+        request_id: u64,
+        requested_model: String,
+        actual_model: String,
+        succeeded: bool,
+        models: Vec<LiveModelOption>,
+        thinking_level: Option<ThinkingLevel>,
+        thinking_available: bool,
+        reason: Option<String>,
+    },
+    ThinkingLevelVerified {
+        request_id: u64,
+        requested_level: ThinkingLevel,
+        actual_level: Option<ThinkingLevel>,
+        succeeded: bool,
+        reason: Option<String>,
     },
     MediaFetchSuccess {
         request_id: u64,
@@ -279,6 +317,10 @@ fn wake_host_window(hwnd_atomic: &AtomicIsize) {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum IncomingWebMessage {
@@ -322,6 +364,17 @@ enum IncomingWebMessage {
     },
     Conversations {
         items: Vec<JsConversationItem>,
+        #[serde(default = "default_true")]
+        has_more: bool,
+    },
+    ConversationsPage {
+        #[serde(default)]
+        request_id: u64,
+        items: Vec<JsConversationItem>,
+        #[serde(default)]
+        added_count: usize,
+        #[serde(default)]
+        has_more: bool,
     },
     ConversationLoaded {
         #[serde(default)]
@@ -344,6 +397,42 @@ enum IncomingWebMessage {
     Models {
         active_model: String,
         items: Vec<JsModelItem>,
+        #[serde(default)]
+        thinking_level: Option<String>,
+        #[serde(default)]
+        thinking_available: bool,
+    },
+    ModelsSyncFailed {
+        reason: String,
+        #[serde(default)]
+        diagnostic: Option<String>,
+        #[serde(default)]
+        active_model: Option<String>,
+    },
+    ModelSelectionResult {
+        #[serde(default)]
+        request_id: u64,
+        requested_model: String,
+        actual_model: String,
+        succeeded: bool,
+        #[serde(default)]
+        items: Vec<JsModelItem>,
+        #[serde(default)]
+        thinking_level: Option<String>,
+        #[serde(default)]
+        thinking_available: bool,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    ThinkingLevelResult {
+        #[serde(default)]
+        request_id: u64,
+        requested_level: String,
+        #[serde(default)]
+        actual_level: Option<String>,
+        succeeded: bool,
+        #[serde(default)]
+        reason: Option<String>,
     },
     MediaOk {
         request_id: u64,
@@ -604,13 +693,142 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     });
   }
 
-  function findComposerInput() {
-    return (
-      document.querySelector('rich-textarea .ql-editor[contenteditable="true"]') ||
-      document.querySelector('.ql-editor[contenteditable="true"]') ||
-      document.querySelector('div[contenteditable="true"][role="textbox"]') ||
-      document.querySelector('textarea')
+  // -------------------------------------------------------------------------
+  // 0. Shadow DOM + Light DOM Hızlı Tek-Geçişli Tarama ve Saf setTimeout Yardımcıları
+  // -------------------------------------------------------------------------
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function queryAllDeep(selector, root) {
+    const out = [];
+    const outSet = new Set();
+    const visitedRoots = new Set();
+    const walk = (scope) => {
+      if (!scope || visitedRoots.has(scope)) return;
+      visitedRoots.add(scope);
+      if (scope.querySelectorAll) {
+        try {
+          const matches = scope.querySelectorAll(selector);
+          for (let i = 0; i < matches.length; i++) {
+            const el = matches[i];
+            if (!outSet.has(el)) {
+              outSet.add(el);
+              out.push(el);
+            }
+          }
+        } catch (_) {}
+        try {
+          const all = scope.querySelectorAll('*');
+          for (let i = 0; i < all.length; i++) {
+            const node = all[i];
+            if (node.shadowRoot) {
+              walk(node.shadowRoot);
+            }
+            if (node.tagName === 'IFRAME') {
+              try {
+                const frameDoc = node.contentDocument;
+                if (frameDoc) walk(frameDoc);
+              } catch (_) {}
+            }
+          }
+        } catch (_) {}
+      }
+    };
+    walk(root || document);
+    return out;
+  }
+
+  function queryOneDeep(selector, root) {
+    const scope = root || document;
+    if (scope && scope.querySelector) {
+      try {
+        const direct = scope.querySelector(selector);
+        if (direct) return direct;
+      } catch (_) {}
+    }
+    const all = queryAllDeep(selector, scope);
+    return all.length > 0 ? all[0] : null;
+  }
+
+  function findElementByIdDeep(id) {
+    if (!id) return null;
+    const direct = document.getElementById(id);
+    if (direct) return direct;
+    try {
+      const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : id.replace(/["\\]/g, '\\$&');
+      return queryOneDeep('[id="' + escaped + '"]', document);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function parentAcrossShadow(el) {
+    if (!el) return null;
+    if (el.parentElement) return el.parentElement;
+    const root = el.getRootNode ? el.getRootNode() : null;
+    if (root && root.host) return root.host;
+    return null;
+  }
+
+  function closestAcrossShadow(el, selector) {
+    let cur = el;
+    while (cur) {
+      if (cur.matches && cur.matches(selector)) return cur;
+      cur = parentAcrossShadow(cur);
+    }
+    return null;
+  }
+
+  /// Öğenin YALNIZCA sol kenar çubuğu (sohbet listesi / nav) içinde olup olmadığını belirler.
+  /// KRİTİK: `<bard-sidenav>` ve `<side-navigation-v2>` güncel Gemini DOM'unda ana sohbet
+  /// (`<bard-sidenav-content>`, `<chat-window>`, `<main>`) alanını da sarabildiği için asla
+  /// doğrudan dışlama listesine alınmaz!
+  function isInsideSidebarNav(el) {
+    if (!el) return false;
+    if (
+      closestAcrossShadow(
+        el,
+        'bard-sidenav-content, chat-window, input-container, [data-test-id="chat-app"], main, [role="main"]'
+      )
+    ) {
+      return false;
+    }
+    return !!closestAcrossShadow(
+      el,
+      'conversations-list, [data-test-id="all-conversations"], side-navigation-content, mat-sidenav, nav, [role="navigation"]'
     );
+  }
+
+  function findComposerInput() {
+    const selectors = [
+      'rich-textarea .ql-editor[contenteditable="true"]',
+      'rich-textarea .ql-editor[contenteditable]',
+      '.ql-editor[contenteditable="true"]',
+      '.ql-editor[contenteditable]',
+      '[contenteditable="true"][role="textbox"]',
+      '[contenteditable="plaintext-only"][role="textbox"]',
+      '[role="textbox"][contenteditable]',
+      '[contenteditable="true"][aria-label*="Gemini" i]',
+      '[contenteditable="plaintext-only"][aria-label*="Gemini" i]',
+      '[contenteditable][aria-label*="sorun" i]',
+      '[contenteditable][aria-label*="Ask" i]',
+      'rich-textarea [contenteditable]',
+      'div[contenteditable="true"]',
+      'div[contenteditable="plaintext-only"]',
+      'textarea',
+      'input[type="text"][aria-label*="Gemini" i]'
+    ];
+    for (const sel of selectors) {
+      const matches = queryAllDeep(sel, document);
+      for (const el of matches) {
+        if (!el || !el.isConnected) continue;
+        if (el.getAttribute && el.getAttribute('contenteditable') === 'false') continue;
+        if (isInsideSidebarNav(el)) continue;
+        return el;
+      }
+    }
+    return null;
   }
 
   function findSendButton() {
@@ -769,12 +987,12 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
 
   function findConversationListContainer() {
     return (
-      document.querySelector('conversations-list') ||
-      document.querySelector('[data-test-id="all-conversations"]') ||
-      document.querySelector('.conversations-container') ||
-      document.querySelector('.conversation-items-container') ||
-      document.querySelector('side-navigation-v2') ||
-      document.querySelector('bard-sidenav') ||
+      queryOneDeep('conversations-list', document) ||
+      queryOneDeep('[data-test-id="all-conversations"]', document) ||
+      queryOneDeep('.conversations-container', document) ||
+      queryOneDeep('.conversation-items-container', document) ||
+      queryOneDeep('side-navigation-v2', document) ||
+      queryOneDeep('bard-sidenav', document) ||
       document
     );
   }
@@ -910,26 +1128,156 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     return '';
   }
 
+  function collectConversationItems() {
+    const seen = new Set();
+    const items = [];
+
+    // Gerçek Gemini kenar çubuğundaki "Tümü" (All) altındaki sohbet bağlantı/öğelerini
+    // (Shadow DOM dahil) tara; hesap/profil/footer öğeleri kesin olarak dışlanır.
+    const listRoot = findConversationListContainer();
+    const candidates = queryAllDeep('a[href*="/app/"], [data-test-id="conversation"]', listRoot);
+
+    for (const el of candidates) {
+      if (isDisallowedConversationElement(el)) continue;
+      const id = extractConversationIdFromElement(el);
+      if (!id || seen.has(id)) continue;
+      const title = cleanConversationTitle(el);
+      if (!title || isDisallowedConversationTitle(title)) continue;
+      seen.add(id);
+      items.push({ id, title, pinned: isElementPinned(el) });
+      if (items.length >= 500) break;
+    }
+    return items;
+  }
+
+  function findSidebarScrollContainers() {
+    const out = [];
+    const seen = new Set();
+    const addIfScrollable = (el, requireOverflow) => {
+      if (!el || seen.has(el) || el === document.body || el === document.documentElement) return;
+      try {
+        const st = window.getComputedStyle(el);
+        const oy = st.overflowY || st.overflow || '';
+        const hasScrollStyle = oy === 'auto' || oy === 'scroll' || oy === 'overlay';
+        const hasOverflow = el.scrollHeight > el.clientHeight + 4;
+        if ((hasScrollStyle && hasOverflow) || (!requireOverflow && hasOverflow) || (hasScrollStyle && el.scrollHeight > 120)) {
+          seen.add(el);
+          out.push(el);
+        }
+      } catch (_) {}
+    };
+
+    // 1. İlk sohbet öğesinden yukarı doğru tüm kaydırılabilir ata kapsayıcıları bul (Shadow DOM dahil)
+    const listRoot = findConversationListContainer();
+    const firstItem = queryOneDeep('a[href*="/app/"], [data-test-id="conversation"]', listRoot);
+    let cur = firstItem ? parentAcrossShadow(firstItem) : listRoot;
+    for (let depth = 0; depth < 14 && cur && cur !== document.body; depth++) {
+      addIfScrollable(cur, true);
+      cur = parentAcrossShadow(cur);
+    }
+
+    // 2. "Tümü" / "All" / "Все" başlığının bulunduğu kapsayıcı zincirini kontrol et
+    const navRoot = queryOneDeep('side-navigation-v2, bard-sidenav, nav', document) || listRoot;
+    if (navRoot) {
+      const buttons = queryAllDeep('button, h2, h3, span, div', navRoot);
+      for (const el of buttons) {
+        if (el.children && el.children.length > 2) continue;
+        const txt = (el.textContent || '').trim().toLocaleLowerCase('tr-TR');
+        if (txt === 'tümü' || txt === 'all' || txt === 'все') {
+          let p = parentAcrossShadow(el);
+          for (let d = 0; d < 6 && p && p !== document.body; d++) {
+            addIfScrollable(p, true);
+            p = parentAcrossShadow(p);
+          }
+          break;
+        }
+      }
+    }
+
+    // 3. Bilinen yedek kaydırma kapsayıcıları
+    const fallbackSels = [
+      'infinite-scroller',
+      '.overflow-container',
+      '.sidenav-with-history-container',
+      '[data-test-id="all-conversations"]',
+      'conversations-list',
+      'side-navigation-v2'
+    ];
+    for (const sel of fallbackSels) {
+      const fb = queryOneDeep(sel, document);
+      if (fb) addIfScrollable(fb, false);
+    }
+
+    return out;
+  }
+
+  function findSidebarScrollContainer() {
+    const list = findSidebarScrollContainers();
+    return list.length > 0 ? list[0] : null;
+  }
+
+  function clickSidebarShowMore() {
+    const navRoot =
+      queryOneDeep('conversations-list', document) ||
+      queryOneDeep('side-navigation-v2', document) ||
+      queryOneDeep('bard-sidenav', document) ||
+      queryOneDeep('nav', document);
+    if (!navRoot) return false;
+    const btns = queryAllDeep('button, [role="button"]', navRoot);
+    for (const btn of btns) {
+      if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+      if (closestAcrossShadow(btn, 'footer, [data-test-id*="account" i], [data-test-id*="profile" i]')) continue;
+      const lines = extractCleanTextLines(btn);
+      const joined = lines.join(' ').trim().toLocaleLowerCase('tr-TR');
+      if (
+        /^(daha fazla|daha fazlasını göster|show more|more|load more|показать больше|ещё|еще)$/i.test(joined) ||
+        btn.getAttribute('data-test-id') === 'load-more-button' ||
+        btn.getAttribute('data-test-id') === 'show-more-button'
+      ) {
+        btn.click();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function scrollSidebarDownStep(scroller) {
+    const scrollers = findSidebarScrollContainers();
+    if (scroller && !scrollers.includes(scroller)) scrollers.unshift(scroller);
+    let moved = false;
+
+    for (const sc of scrollers) {
+      if (!sc) continue;
+      const prevTop = sc.scrollTop;
+      const step = Math.max(sc.clientHeight * 0.9, 460);
+      sc.scrollTop = Math.min(sc.scrollHeight, prevTop + step);
+      try {
+        sc.dispatchEvent(new Event('scroll', { bubbles: true }));
+        sc.dispatchEvent(new WheelEvent('wheel', { deltaY: 420, bubbles: true, cancelable: true }));
+      } catch (_) {}
+      if (sc.scrollTop !== prevTop || sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 4) {
+        moved = true;
+      }
+    }
+
+    // En alttaki son sohbet öğesini görünür alana kaydırarak IntersectionObserver tetikle
+    const listRoot = findConversationListContainer();
+    const links = queryAllDeep('a[href*="/app/"], [data-test-id="conversation"]', listRoot);
+    if (links.length > 0) {
+      try {
+        links[links.length - 1].scrollIntoView({ block: 'end', behavior: 'instant' });
+      } catch (_) {}
+    }
+    return moved;
+  }
+
+  let sidebarPagingBusy = false;
+  let initialHistoryHydrated = false;
+  let sidebarHasMoreKnown = true;
+
   function syncConversations() {
     try {
-      const seen = new Set();
-      const items = [];
-
-      // Yalnızca gerçek sohbet listesi konteynerindeki gerçek sohbet bağlantı/öğelerini tara
-      const listRoot = findConversationListContainer();
-      const candidates = listRoot.querySelectorAll('a[href*="/app/"], [data-test-id="conversation"]');
-
-      for (const el of candidates) {
-        if (isDisallowedConversationElement(el)) continue;
-        const id = extractConversationIdFromElement(el);
-        if (!id || seen.has(id)) continue;
-        const title = cleanConversationTitle(el);
-        if (!title || isDisallowedConversationTitle(title)) continue;
-        seen.add(id);
-        items.push({ id, title, pinned: isElementPinned(el) });
-        if (items.length >= 100) break;
-      }
-
+      const items = collectConversationItems();
       if (items.length === 0) {
         ensureSideNavHydrated();
         return;
@@ -938,9 +1286,122 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
       const hash = JSON.stringify(items);
       if (hash !== lastConvHash) {
         lastConvHash = hash;
-        post({ type: 'conversations', items });
+        post({ type: 'conversations', items, has_more: sidebarHasMoreKnown });
+      }
+
+      // İlk yüklemede en az 20 sohbet dolana kadar arka planda programatik kaydırarak hidrate et
+      if (!initialHistoryHydrated && items.length < 20 && !sidebarPagingBusy) {
+        hydrateInitialConversations(20);
       }
     } catch (_) {}
+  }
+
+  async function hydrateInitialConversations(minTarget) {
+    if (sidebarPagingBusy) return;
+    sidebarPagingBusy = true;
+    try {
+      ensureSideNavHydrated();
+      await new Promise(r => setTimeout(r, 250));
+      let items = collectConversationItems();
+      let stagnantRounds = 0;
+
+      for (let round = 0; round < 7 && items.length < minTarget && stagnantRounds < 2; round++) {
+        const prevCount = items.length;
+        clickSidebarShowMore();
+        const scroller = findSidebarScrollContainer();
+        scrollSidebarDownStep(scroller);
+
+        const grew = await waitUntil(() => collectConversationItems().length > prevCount, 1200, 140);
+        items = collectConversationItems();
+        if (grew && items.length > prevCount) {
+          stagnantRounds = 0;
+        } else {
+          stagnantRounds++;
+        }
+      }
+
+      initialHistoryHydrated = true;
+      sidebarHasMoreKnown = stagnantRounds < 2 || items.length >= minTarget;
+
+      // Görsel düzeni temiz tutmak için kenar çubuğunu üste al
+      const scroller = findSidebarScrollContainer();
+      if (scroller && items.length <= minTarget + 10) {
+        scroller.scrollTop = 0;
+      }
+
+      if (items.length > 0) {
+        lastConvHash = JSON.stringify(items);
+        post({ type: 'conversations', items, has_more: sidebarHasMoreKnown });
+      }
+    } catch (_) {
+    } finally {
+      sidebarPagingBusy = false;
+    }
+  }
+
+  async function loadMoreConversations(requestId) {
+    if (sidebarPagingBusy) {
+      const cur = collectConversationItems();
+      post({
+        type: 'conversations_page',
+        request_id: requestId,
+        items: cur,
+        added_count: 0,
+        has_more: sidebarHasMoreKnown
+      });
+      return;
+    }
+    sidebarPagingBusy = true;
+    try {
+      ensureSideNavHydrated();
+      const beforeItems = collectConversationItems();
+      const beforeCount = beforeItems.length;
+      let items = beforeItems;
+      let addedTotal = 0;
+
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const stepBefore = items.length;
+        clickSidebarShowMore();
+        const scroller = findSidebarScrollContainer();
+        scrollSidebarDownStep(scroller);
+        if (scroller) {
+          scroller.scrollTop = scroller.scrollHeight;
+          try { scroller.dispatchEvent(new Event('scroll', { bubbles: true })); } catch (_) {}
+        }
+
+        const grew = await waitUntil(() => collectConversationItems().length > stepBefore, 1300, 150);
+        items = collectConversationItems();
+        if (grew && items.length > stepBefore) {
+          addedTotal = items.length - beforeCount;
+          if (addedTotal >= 10) break;
+        } else if (attempt >= 1) {
+          break;
+        }
+      }
+
+      const hasMore = addedTotal > 0;
+      sidebarHasMoreKnown = hasMore;
+      if (items.length > 0) {
+        lastConvHash = JSON.stringify(items);
+      }
+      post({
+        type: 'conversations_page',
+        request_id: requestId,
+        items,
+        added_count: Math.max(0, items.length - beforeCount),
+        has_more: hasMore
+      });
+    } catch (_) {
+      post({
+        type: 'conversations_page',
+        request_id: requestId,
+        items: collectConversationItems(),
+        added_count: 0,
+        has_more: false
+      });
+    } finally {
+      sidebarPagingBusy = false;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1119,10 +1580,12 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
   }
 
   // -------------------------------------------------------------------------
-  // 5. Canlı Model İsimlerini Dinamik Olarak Çekme (İkon Ligatürleri Filtreli)
+  // 5. Canlı Model İsimlerini Çekme + Model & Düşünme Düzeyi Canlı Teyit Motoru
   // -------------------------------------------------------------------------
   let lastModelsHash = '';
-  let probingModels = false;
+  let lastActiveModelSeen = '';
+  let modelsHydrated = false;
+  let modelOpBusy = false;
 
   const ICON_LIGATURE_RE = /^(check(_small|_circle)?|done|lock(_outline)?|keyboard_arrow_(down|up|left|right)|chevron_(right|left)|expand_(more|less)|arrow_drop_(down|up)|more_(vert|horiz)|keep(_off)?|push_pin|auto_awesome|spark(le|les)?|bolt|stars|tune|info|upgrade|new_releases|verified|workspace_premium|close|add|search|side_nav)$/i;
 
@@ -1181,12 +1644,10 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
       .filter((s) => {
         if (!s) return false;
         if (ICON_LIGATURE_RE.test(s)) return false;
-        // Material Symbols snake_case ligatür koruması (ör. check_small, arrow_forward)
         if (/^[a-z0-9]+(_[a-z0-9]+)+$/.test(s)) return false;
         return true;
       });
 
-    // Ardışık tekrarları kaldır
     const dedup = [];
     for (const line of lines) {
       if (dedup.length === 0 || dedup[dedup.length - 1] !== line) {
@@ -1207,7 +1668,36 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     return false;
   }
 
-  const MODEL_ACTION_BLACKLIST_RE = /^(paylaş|sabitle|sabitlemeyi kaldır|yeniden adlandır|okunmadı olarak işaretle|okundu olarak işaretle|sil|sohbeti sil|kopyala|bağlantıyı kopyala|bildir|share|pin|unpin|rename|delete|delete chat|mark as unread|mark as read|copy link|report|etkinlik|activity|ayarlar|settings|yardım|help|gizlilik|privacy|oturumu kapat|çıkış yap|sign out|dosya yükle|dosya yükleyin|drive'dan ekle|görüntü oluştur|video oluştur|diğer yüklemeler|diğer araçlar|google'da ara)$/i;
+  function isElementUsable(el, strictVisible) {
+    if (!el || !el.isConnected) return false;
+    if (el.hasAttribute && (el.hasAttribute('hidden') || el.hasAttribute('inert'))) return false;
+    try {
+      const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const st = view.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden') return false;
+      // Ekran dışı/gizli WebView2 altında CSS geçişleri geçici opacity:0 veya 0x0 rect dönebilir;
+      // strictVisible=false iken öğeyi geometriden dolayı asla eleme!
+      if (strictVisible && !document.hidden) {
+        if (parseFloat(st.opacity || '1') === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 2 && r.height > 2;
+      }
+      return true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  const CHAT_CONTEXT_MENU_RE = /^(paylaş|sabitle|sabitlemeyi kaldır|yeniden adlandır|okunmadı olarak işaretle|okundu olarak işaretle|sil|sohbeti sil|kopyala|bağlantıyı kopyala|bildir|share|pin|unpin|rename|delete|delete chat|mark as unread|mark as read|copy link|report|поделиться|закрепить|открепить|переименовать|удалить|удалить чат|отметить как непрочитанное)$/i;
+  const MODEL_ACTION_BLACKLIST_RE = /^(paylaş|sabitle|sabitlemeyi kaldır|yeniden adlandır|okunmadı olarak işaretle|okundu olarak işaretle|sil|sohbeti sil|kopyala|bağlantıyı kopyala|bildir|share|pin|unpin|rename|delete|delete chat|mark as unread|mark as read|copy link|report|поделиться|закрепить|открепить|переименовать|удалить|удалить чат|отметить как непрочитанное|etkinlik|activity|ayarlar|settings|yardım|yardım merkezi|help|help center|справка|помощь|gizlilik|privacy|oturumu kapat|çıkış yap|sign out|dosya yükle|dosya yükleyin|drive'dan ekle|görüntü oluştur|video oluştur|diğer yüklemeler|diğer araçlar|google'da ara|ekranı paylaş|share screen|поделиться экраном)$/i;
+  const THINKING_TRIGGER_RE = /(düşünme\s+düzeyi|thinking\s+level|уровень\s+размышления|уровень\s+мышления)/i;
+  const UPGRADE_ROW_RE = /(yükselt|upgrade|обновить\s+план|перейти\s+на)/i;
+  const KNOWN_MODEL_WORD_RE = /\b(neon|helium|carbon|argon|flash|pro|ultra|auto|otomatik|авто|thinking|reasoning|hızlı|fast|gemini)\b/i;
+
+  function isChatContextActionLabel(text) {
+    const low = (text || '').trim().toLocaleLowerCase('tr-TR');
+    return !!low && CHAT_CONTEXT_MENU_RE.test(low);
+  }
 
   function isDisallowedModelActionLabel(text) {
     const low = (text || '').trim().toLocaleLowerCase('tr-TR');
@@ -1215,216 +1705,1085 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     return MODEL_ACTION_BLACKLIST_RE.test(low);
   }
 
+  function extractFlexibleTextLines(el) {
+    if (!el) return [];
+    const raw = (el.innerText || el.textContent || '');
+    const lines = raw
+      .split(/\r?\n/)
+      .map(s => s.replace(/\s+/g, ' ').trim())
+      .filter((s) => {
+        if (!s) return false;
+        if (ICON_LIGATURE_RE.test(s)) return false;
+        if (/^[a-z0-9]+(_[a-z0-9]+)+$/.test(s)) return false;
+        return true;
+      });
+    const dedup = [];
+    for (const line of lines) {
+      if (dedup.length === 0 || dedup[dedup.length - 1] !== line) {
+        dedup.push(line);
+      }
+    }
+    return dedup;
+  }
+
+  function normalizeModelToken(s) {
+    return (s || '').trim().toLocaleLowerCase('tr-TR').replace(/\s+/g, ' ');
+  }
+
+  function detectThinkingLevelKey(text) {
+    const low = normalizeModelToken(text);
+    if (!low) return null;
+    if (/^(düşük|dusuk|low|низкий)\b/.test(low) || low.includes('hızlı ve verimli') || low.includes('fast and efficient') || low.includes('быстро и эффективно')) {
+      return 'low';
+    }
+    if (/^(orta|medium|средний)\b/.test(low) || low.includes('dengeli') || low.includes('balanced') || low.includes('сбалансирован')) {
+      return 'medium';
+    }
+    if (/^(yüksek|yuksek|high|высокий)\b/.test(low) || low.includes('ekstra kapsamlı') || low.includes('extra thorough') || low.includes('максимальн')) {
+      return 'high';
+    }
+    return null;
+  }
+
+  function findComposerContainerFromInput(input) {
+    if (!input) return null;
+    const ownerDoc = input.ownerDocument || document;
+    let container = parentAcrossShadow(input);
+    let bestFallback = null;
+    for (
+      let depth = 0;
+      depth < 10 && container && container !== ownerDoc.body && container !== ownerDoc.documentElement;
+      depth++
+    ) {
+      if (isInsideSidebarNav(container)) break;
+      const btns = queryAllDeep('button, [role="button"]', container).filter(
+        b => isElementUsable(b, false) && !isInsideSidebarNav(b)
+      );
+      if (btns.length >= 2) {
+        const r = container.getBoundingClientRect ? container.getBoundingClientRect() : null;
+        if (!r || r.width === 0 || (r.width >= 220 && r.width <= 1320 && r.height <= 520)) {
+          bestFallback = container;
+          // Model butonu veya en az 3 buton (+, model, mic/send) barındıran ilk ortak kapsayıcıyı seç
+          if (
+            btns.length >= 3 ||
+            btns.some(
+              b =>
+                b.getAttribute('data-test-id') === 'bard-mode-menu-button' ||
+                b.getAttribute('aria-haspopup') === 'menu'
+            )
+          ) {
+            return container;
+          }
+        }
+      }
+      container = parentAcrossShadow(container);
+    }
+    return bestFallback;
+  }
+
   function findModelSwitcherButton() {
-    const direct =
-      document.querySelector('bard-mode-switcher button') ||
-      document.querySelector('[data-test-id="bard-mode-menu-button"]') ||
-      document.querySelector('button[aria-label*="model" i]') ||
-      document.querySelector('button[aria-label*="Mod seç" i]');
-    if (direct && !direct.closest('side-navigation-v2, bard-sidenav, conversations-list')) {
-      return direct;
+    // 1. Öncelik: Kesin ve benzersiz Base UI / Angular seçicileri (Light DOM, Shadow DOM ve same-origin iframe).
+    // Bu seçiciler sol menüde bulunmadığı için hiçbir üst kapsayıcı (bard-sidenav vb.) yüzünden elenmez!
+    const directSelectors = [
+      'button[data-test-id="bard-mode-menu-button"]',
+      '[data-test-id="bard-mode-menu-button"]',
+      'button[aria-keyshortcuts="Control+Shift+M"]',
+      'button[aria-label*="Seçili model" i]',
+      'button[aria-label*="Selected model" i]',
+      'button[aria-label*="Выбранная модель" i]',
+      'bard-mode-switcher button',
+      '[data-test-id*="mode-switcher"] button',
+      '[data-test-id*="model-switcher"] button',
+      'button[aria-label*="Mod seç" i]',
+      'button[aria-label*="Switch model" i]',
+      'button[aria-label*="Choose model" i]'
+    ];
+    for (const sel of directSelectors) {
+      let directEl = null;
+      try { directEl = document.querySelector(sel); } catch (_) {}
+      if (directEl && isElementUsable(directEl, false)) {
+        return directEl;
+      }
+      const matches = queryAllDeep(sel, document);
+      for (const el of matches) {
+        if (isElementUsable(el, false)) {
+          return el;
+        }
+      }
     }
 
+    // 2. Öncelik: Ortadaki yazma kutusu (composer pill) kapsayıcısı içindeki SAĞ taraf model düğmesi
     const input = findComposerInput();
-    const composerRoot = input ? (input.closest('input-area-v2, .input-area-container, form, fieldset') || input.parentElement?.parentElement?.parentElement) : null;
-    if (composerRoot) {
-      const btns = Array.from(composerRoot.querySelectorAll('button'));
+    const composerBox = findComposerContainerFromInput(input);
+    if (composerBox) {
+      const boxRect = composerBox.getBoundingClientRect ? composerBox.getBoundingClientRect() : null;
+      const midX = boxRect && boxRect.width > 0 ? boxRect.left + boxRect.width * 0.42 : 0;
+      const btns = queryAllDeep('button, [role="button"]', composerBox).filter(
+        b => isElementUsable(b, false) && !isInsideSidebarNav(b)
+      );
+      let bestBtn = null;
+      let bestScore = -1;
+
       for (const b of btns) {
-        if (b.closest('side-navigation-v2, bard-sidenav')) continue;
         const lines = extractCleanTextLines(b);
         const txt = lines[0] || '';
-        if (!txt || txt.length > 28) continue;
-        if (isDisallowedModelActionLabel(txt)) continue;
-        if (/ekranı paylaş|share|gönder|send|durdur|stop|mikrofon|mic|dosya|upload|ekle|add/i.test(txt)) continue;
-        if (b.getAttribute('aria-haspopup') || b.querySelector('mat-icon, svg, .google-symbols')) {
-          return b;
+        const aria = (b.getAttribute('aria-label') || '').trim();
+        const combined = (txt + ' ' + aria).trim();
+        if (!combined) continue;
+        if (txt && txt.length > 36) continue;
+        if (txt && isDisallowedModelActionLabel(txt)) continue;
+        // Sol '+' ekleme, ekran paylaş, mikrofon, gönder, durdur düğmelerini dışla
+        if (/^(ekle|add|\+|dosya|upload|ekranı paylaş|share screen|gönder|send|durdur|stop|mikrofon|microphone|mic|canlı|live|ses|voice|araçlar|tools|kapat|close)$/i.test(txt)) {
+          continue;
         }
+        if (/mikrofon|microphone|gönder|send\s+message|durdur|stop\s+response|dosya\s+yükle|upload\s+file|ekranı\s+paylaş|share\s+screen/i.test(aria)) {
+          continue;
+        }
+
+        let score = 0;
+        if (b.getAttribute('data-test-id') === 'bard-mode-menu-button') score += 30;
+        if (b.getAttribute('aria-keyshortcuts') === 'Control+Shift+M') score += 25;
+        const hasPopup = b.getAttribute('aria-haspopup');
+        if (hasPopup === 'menu' || hasPopup === 'listbox' || hasPopup === 'true') score += 8;
+        if (b.hasAttribute('aria-expanded')) score += 6;
+        if (b.hasAttribute('aria-controls')) score += 4;
+        if (hasIconKeyword(b, /keyboard_arrow_down|arrow_drop_down|expand_more|chevron/i) || b.querySelector('svg')) score += 5;
+        if (txt.length >= 2 && txt.length <= 24) score += 4;
+        if (KNOWN_MODEL_WORD_RE.test(combined)) score += 10;
+        const bRect = b.getBoundingClientRect ? b.getBoundingClientRect() : null;
+        if (bRect && bRect.width > 0 && midX > 0 && bRect.left >= midX) score += 5;
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestBtn = b;
+        }
+      }
+      if (bestBtn && bestScore >= 7) {
+        return bestBtn;
+      }
+    }
+
+    // 3. Öncelik: Sayfa geneli yedek (sidebar dışındaki aria-haspopup="menu" / model isimli butonlar)
+    const allButtons = queryAllDeep('button[aria-haspopup], button[aria-expanded], [role="button"][aria-haspopup]', document);
+    for (const b of allButtons) {
+      if (!isElementUsable(b, false) || isInsideSidebarNav(b)) continue;
+      const lines = extractCleanTextLines(b);
+      const txt = lines[0] || '';
+      const aria = (b.getAttribute('aria-label') || '').trim();
+      if (txt && isDisallowedModelActionLabel(txt)) continue;
+      if (KNOWN_MODEL_WORD_RE.test(txt + ' ' + aria)) {
+        return b;
       }
     }
     return null;
   }
 
-  function extractShortModelLabel(btn) {
-    if (!btn) return '';
-    const lines = extractCleanTextLines(btn);
-    const label = lines[0] || '';
-    if (!label || isDisallowedModelActionLabel(label)) return '';
-    return label;
+  /// Kişisel veri, query veya hash sızdırmadan yalnızca host+pathname ve temel DOM sayaçlarını döndürür.
+  function collectPageDiagTokens() {
+    try {
+      const safeUrl = ((location && location.host) || '') + ((location && location.pathname) || '');
+      const btnCount = queryAllDeep('button, [role="button"]', document).length;
+      const inputCount = queryAllDeep(
+        'textarea, [contenteditable]:not([contenteditable="false"]), input:not([type="hidden"]), [role="textbox"]',
+        document
+      ).length;
+      const iframeCount = document.querySelectorAll('iframe').length;
+      return `url=${safeUrl || 'none'} btns=${btnCount} inputs=${inputCount} iframes=${iframeCount}`;
+    } catch (_) {
+      return 'url=err btns=? inputs=? iframes=?';
+    }
   }
 
+  function extractShortModelLabel(btn) {
+    if (!btn) return '';
+    // A: Önce butonun görünen temiz metnini oku (ör. <span>Helium</span> / <span>Neon</span>)
+    const lines = extractCleanTextLines(btn);
+    if (lines.length > 0 && lines[0] && !isDisallowedModelActionLabel(lines[0])) {
+      return lines[0];
+    }
+    // B: Yedek olarak aria-label="Seçili model: Helium" / "Selected model: Neon" biçiminden çıkar
+    const aria = (btn.getAttribute('aria-label') || '').trim();
+    const m = aria.match(/(?:seçili\s+model|selected\s+model|выбранная\s+модель|model)\s*:\s*([^,\n()]+)/i);
+    if (m && m[1]) {
+      const candidate = m[1].trim();
+      if (candidate && !isDisallowedModelActionLabel(candidate)) {
+        return candidate;
+      }
+    }
+    return '';
+  }
+
+  /// Kişisel sohbet içeriği veya e-posta içermeyen güvenli composer buton teşhis özeti üretir.
+  function collectComposerDiagnosticSummary() {
+    try {
+      const input = findComposerInput();
+      const box = findComposerContainerFromInput(input);
+      const sourceRoot = box || document;
+      const btns = queryAllDeep('button, [role="button"]', sourceRoot)
+        .filter(b => !isInsideSidebarNav(b))
+        .slice(0, 14);
+      const cleanToken = (s, maxLen) => {
+        const v = String(s || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+        if (!v || v.includes('@')) return '-';
+        return v.length > maxLen ? v.slice(0, maxLen) + '…' : v;
+      };
+      const items = btns.map((b) => {
+        const tag = (b.tagName || '').toUpperCase();
+        const role = cleanToken(b.getAttribute('role'), 16);
+        const testId = cleanToken(b.getAttribute('data-test-id'), 28);
+        const aria = cleanToken(b.getAttribute('aria-label'), 36);
+        const popup = cleanToken(b.getAttribute('aria-haspopup'), 12);
+        const exp = cleanToken(b.getAttribute('aria-expanded'), 8);
+        const txt = cleanToken(extractCleanTextLines(b).join(' '), 24);
+        return `${tag}[role=${role},tid=${testId},aria="${aria}",popup=${popup},exp=${exp},txt="${txt}"]`;
+      });
+      return `${collectPageDiagTokens()} vp=${window.innerWidth}x${window.innerHeight} hidden=${document.hidden} input=${!!input} box=${!!box} count=${btns.length} btns=[${items.join('; ')}]`;
+    } catch (e) {
+      return 'diag_err=' + String(e);
+    }
+  }
+
+  function clickSingleElement(el) {
+    if (!el) return;
+    try {
+      if (el.focus) el.focus();
+      el.click();
+    } catch (_) {}
+  }
+
+  async function dispatchPointerOnlyTap(el) {
+    if (!el) return;
+    try {
+      if (el.focus) el.focus();
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+      const cx = rect.left + rect.width * 0.5;
+      const cy = rect.top + rect.height * 0.5;
+      const pOpts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 1 };
+      if (typeof PointerEvent !== 'undefined') {
+        el.dispatchEvent(new PointerEvent('pointerdown', pOpts));
+        await sleep(35);
+        el.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, pOpts, { buttons: 0 })));
+      } else {
+        const mOpts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+        el.dispatchEvent(new MouseEvent('mousedown', mOpts));
+        await sleep(35);
+        el.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, mOpts, { buttons: 0 })));
+      }
+    } catch (_) {}
+  }
+
+  function isButtonExpanded(btn) {
+    if (!btn) return false;
+    return btn.getAttribute('aria-expanded') === 'true' || btn.hasAttribute('data-popup-open');
+  }
+
+  function getControlledIds(btn) {
+    if (!btn) return [];
+    const raw = (btn.getAttribute('aria-controls') || btn.getAttribute('aria-owns') || '').trim();
+    if (!raw) return [];
+    return raw.split(/\s+/).filter(Boolean);
+  }
+
+  function getControlledElement(btn) {
+    const ids = getControlledIds(btn);
+    for (const id of ids) {
+      const el = findElementByIdDeep(id);
+      if (el && isElementUsable(el, false)) return el;
+    }
+    return null;
+  }
+
+  const OVERLAY_MENU_SELECTOR = [
+    '[data-popup-open][role="menu"]',
+    '[data-popup-open][role="listbox"]',
+    '[data-base-ui-portal] [role="menu"]',
+    '[data-base-ui-portal] [role="listbox"]',
+    '.cdk-overlay-pane .mat-mdc-menu-panel',
+    '.cdk-overlay-pane [role="menu"]',
+    '.cdk-overlay-pane [role="listbox"]',
+    '.cdk-overlay-pane [role="dialog"]',
+    '.mat-mdc-menu-panel',
+    '[role="menu"]',
+    '[role="listbox"]',
+    'div[data-test-id*="mode-menu" i]',
+    'div[data-test-id*="model-menu" i]'
+  ].join(', ');
+
   function collectOverlayMenuPanels() {
-    return Array.from(document.querySelectorAll(
-      '.cdk-overlay-pane .mat-mdc-menu-panel, .cdk-overlay-pane [role="menu"], .cdk-overlay-pane [role="listbox"], .mat-mdc-menu-panel'
-    ));
+    return queryAllDeep(OVERLAY_MENU_SELECTOR, document).filter(el => isElementUsable(el, false));
+  }
+
+  function snapshotBodyPortals() {
+    const set = new Set();
+    if (!document.body) return set;
+    Array.from(document.body.children).forEach((ch) => set.add(ch));
+    return set;
+  }
+
+  function countNewBodyPortals(preBodyPortals) {
+    if (!preBodyPortals || !document.body) return 0;
+    let count = 0;
+    const children = document.body.children;
+    for (let i = 0; i < children.length; i++) {
+      if (!preBodyPortals.has(children[i])) count++;
+    }
+    return count;
+  }
+
+  function findOpenedMenuPanel(btn, preExistingPanels, preBodyPortals) {
+    // 1. Kesin Base UI bağlantısı: button[aria-controls="_r_37_"] -> doğrudan hedef menü DOM öğesi
+    const direct = getControlledElement(btn);
+    if (direct) return direct;
+
+    // 2. Yeni açılan veya sonradan [data-popup-open] alan overlay menü panelleri
+    const currentPanels = collectOverlayMenuPanels();
+    for (let i = currentPanels.length - 1; i >= 0; i--) {
+      const p = currentPanels[i];
+      if (!preExistingPanels.has(p) || p.hasAttribute('data-popup-open') || p.hasAttribute('data-open')) {
+        return p;
+      }
+    }
+
+    // 3. document.body altına yeni eklenen Base UI / Floating UI portallarını esnek yakala
+    if (preBodyPortals && document.body) {
+      const children = Array.from(document.body.children);
+      for (let i = children.length - 1; i >= 0; i--) {
+        const ch = children[i];
+        if (!preBodyPortals.has(ch) && isElementUsable(ch, false)) {
+          const innerMenu = queryOneDeep('[role="menu"], [role="listbox"], .mat-mdc-menu-panel, [data-popup-open]', ch) || ch;
+          const rows = collectClickableRowsInPanel(innerMenu);
+          if (rows.length >= 1) {
+            return innerMenu;
+          }
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function collectClickableRowsInPanel(panel) {
+    if (!panel) return [];
+    const primarySel = '[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="radio"], .mat-mdc-menu-content button, button, [role="button"]';
+    let raw = queryAllDeep(primarySel, panel).filter(el => el !== panel && isElementUsable(el, false));
+    if (raw.length === 0) {
+      raw = queryAllDeep('[tabindex="0"], [tabindex="-1"], li, a[href]', panel).filter(el => el !== panel && isElementUsable(el, false));
+    }
+    // Eğer bir kapsayıcı içinde birden fazla gerçek menuitem/option varsa doğrudan iç öğeleri tercih et
+    const menuItemsOnly = raw.filter(el => {
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      return role === 'menuitem' || role === 'menuitemradio' || role === 'menuitemcheckbox' || role === 'option' || role === 'radio';
+    });
+    const source = menuItemsOnly.length >= 1 ? menuItemsOnly : raw;
+    return source.filter(el => !source.some(other => other !== el && other.contains(el)));
+  }
+
+  function isRowSelected(el) {
+    if (!el) return false;
+    return (
+      el.getAttribute('aria-checked') === 'true' ||
+      el.getAttribute('aria-selected') === 'true' ||
+      el.getAttribute('aria-current') === 'true' ||
+      el.hasAttribute('data-checked') ||
+      el.hasAttribute('data-selected') ||
+      el.classList.contains('mdc-list-item--selected') ||
+      el.classList.contains('selected') ||
+      hasIconKeyword(el, /check|done/i)
+    );
+  }
+
+  function isRowLocked(el) {
+    if (!el) return false;
+    return (
+      el.disabled === true ||
+      el.getAttribute('aria-disabled') === 'true' ||
+      el.hasAttribute('data-disabled') ||
+      hasIconKeyword(el, /lock/i)
+    );
   }
 
   function parseModelItemsFromPanel(panel) {
-    if (!panel) return [];
-    const menuEls = panel.querySelectorAll(
-      '.mat-mdc-menu-content button, button[role="menuitem"], button[role="menuitemradio"], [role="menuitem"], [role="menuitemradio"], [role="option"]'
-    );
+    if (!panel) {
+      return { items: [], hasThinkingTrigger: false, rawRowCount: 0, rejectedReason: 'no_panel' };
+    }
+    const menuEls = collectClickableRowsInPanel(panel);
+    if (menuEls.length === 0) {
+      return { items: [], hasThinkingTrigger: false, rawRowCount: 0, rejectedReason: 'no_rows' };
+    }
     const items = [];
     const seen = new Set();
+    let hasThinkingTrigger = false;
+    let emptyTextRows = 0;
 
     for (const el of menuEls) {
-      const cleanLines = extractCleanTextLines(el);
-      if (cleanLines.length === 0) continue;
+      let cleanLines = extractCleanTextLines(el);
+      if (cleanLines.length === 0) {
+        cleanLines = extractFlexibleTextLines(el);
+      }
+      if (cleanLines.length === 0) {
+        emptyTextRows++;
+        continue;
+      }
       const title = cleanLines[0];
       const subtitle = cleanLines.length > 1 ? cleanLines[1] : '';
 
-      // Sohbet 3-nokta bağlam menüsü / sistem eylemi tespit edilirse TÜM menüyü kesin reddet!
+      if (THINKING_TRIGGER_RE.test(cleanLines.join(' '))) {
+        hasThinkingTrigger = true;
+        continue;
+      }
+
+      if (UPGRADE_ROW_RE.test(title)) {
+        continue;
+      }
+
+      // Sohbet 3-nokta bağlam menüsü (Paylaş/Sabitle/Sil vb.) tespit edilirse TÜM menüyü kesin reddet
+      if (isChatContextActionLabel(title) || (subtitle && isChatContextActionLabel(subtitle))) {
+        return { items: [], hasThinkingTrigger: false, rawRowCount: menuEls.length, rejectedReason: 'context_menu' };
+      }
+
+      // Diğer ilgisiz yardımcı/footer satırlarını sadece atla (tüm geçerli listeyi çöpe atma)
       if (isDisallowedModelActionLabel(title) || (subtitle && isDisallowedModelActionLabel(subtitle))) {
-        return [];
-      }
-
-      if (/düşünme düzeyi|thinking level|yükselt|upgrade/i.test(title)) {
         continue;
       }
 
-      // Gerçek model seçeneklerinde başlık ile alt açıklama ayrı ve anlamlı olmalıdır
-      // (Paylaş / Paylaş gibi tek satırlık bağlam menüsü öğelerini ele)
-      if (!subtitle || title.toLocaleLowerCase('tr-TR') === subtitle.toLocaleLowerCase('tr-TR')) {
+      // Bozuk tekrarlı (Paylaş / Paylaş) öğeleri atla
+      if (subtitle && normalizeModelToken(title) === normalizeModelToken(subtitle)) {
         continue;
       }
 
-      // Kısa model adı: alt satır tek/iki kelimelik gerçek model adıysa (Neon, Helium, Carbon, 2.5 Pro, Flash vb.) onu kullan
+      // Kısa model adı: alt satır kısa gerçek model adıysa (Neon, Helium, Carbon, Argon, Pro, Flash vb.) onu kullan
       let shortName = title;
-      if (subtitle.length <= 22 && subtitle.split(' ').length <= 2 && !/sağlar|yardım|analiz|görev/i.test(subtitle)) {
+      if (
+        subtitle &&
+        subtitle.length <= 28 &&
+        subtitle.split(' ').length <= 3 &&
+        !/sağlar|yardım|analiz|görev|adapts|everyday|complex|daily|потребност|задач/i.test(subtitle)
+      ) {
         shortName = subtitle;
       }
-      if (isDisallowedModelActionLabel(shortName)) {
-        return [];
+      if (isChatContextActionLabel(shortName) || isDisallowedModelActionLabel(shortName)) {
+        continue;
       }
 
-      const key = title + '|' + subtitle;
+      const key = normalizeModelToken(title) + '|' + normalizeModelToken(subtitle);
       if (seen.has(key)) continue;
       seen.add(key);
-
-      const selected =
-        el.getAttribute('aria-checked') === 'true' ||
-        el.getAttribute('aria-selected') === 'true' ||
-        el.classList.contains('mdc-list-item--selected') ||
-        hasIconKeyword(el, /check/i);
-      const locked =
-        el.disabled === true ||
-        el.getAttribute('aria-disabled') === 'true' ||
-        hasIconKeyword(el, /lock/i);
 
       items.push({
         id: shortName.toLowerCase().replace(/\s+/g, '_'),
         short_name: shortName,
         title,
         subtitle,
-        selected,
-        locked
+        selected: isRowSelected(el),
+        locked: isRowLocked(el)
       });
     }
-    return items;
+
+    const rejectedReason = items.length > 0
+      ? null
+      : (emptyTextRows === menuEls.length ? 'empty_text' : 'all_filtered');
+    return { items, hasThinkingTrigger, rawRowCount: menuEls.length, rejectedReason };
   }
 
-  function findOpenedModelPanel(btn, preExistingPanels) {
-    const controlledId = btn && (btn.getAttribute('aria-controls') || btn.getAttribute('aria-owns'));
-    if (controlledId) {
-      const direct = document.getElementById(controlledId);
-      if (direct) return direct;
-    }
-    const currentPanels = collectOverlayMenuPanels();
-    for (let i = currentPanels.length - 1; i >= 0; i--) {
-      if (!preExistingPanels.has(currentPanels[i])) {
-        return currentPanels[i];
+  function findThinkingTriggerInPanel(panel) {
+    if (!panel) return null;
+    const rows = collectClickableRowsInPanel(panel);
+    for (const el of rows) {
+      const joined = (extractCleanTextLines(el).join(' ') || extractFlexibleTextLines(el).join(' '));
+      if (THINKING_TRIGGER_RE.test(joined)) {
+        return el;
       }
     }
-    return currentPanels.length > 0 ? currentPanels[currentPanels.length - 1] : null;
+    return null;
   }
 
-  function syncLiveModels(allowMenuProbe) {
-    try {
-      const btn = findModelSwitcherButton();
-      const activeLabel = extractShortModelLabel(btn);
+  function parseThinkingSubmenuPanel(subPanel) {
+    if (!subPanel) return [];
+    const rows = collectClickableRowsInPanel(subPanel);
+    const levels = [];
+    for (const el of rows) {
+      let lines = extractCleanTextLines(el);
+      if (lines.length === 0) lines = extractFlexibleTextLines(el);
+      if (lines.length === 0) continue;
+      const key = detectThinkingLevelKey(lines.join(' '));
+      if (!key) continue;
+      levels.push({ key, el, selected: isRowSelected(el) });
+    }
+    return levels;
+  }
 
-      // Sayfadaki rastgele açık menüleri (3-nokta sohbet menüsü vb.) ASLA körlemesine okuma!
-      // Yalnızca model seçici butonuna tıklandıktan hemen sonra açılan overlay menüyü oku.
-      if (allowMenuProbe && btn && !probingModels && document.visibilityState !== 'visible') {
-        probingModels = true;
-        const preExistingPanels = new Set(collectOverlayMenuPanels());
-        btn.click();
-        setTimeout(() => {
-          try {
-            const panel = findOpenedModelPanel(btn, preExistingPanels);
-            const probed = parseModelItemsFromPanel(panel);
-            if (probed.length > 0) {
-              const active = (probed.find(i => i.selected)?.short_name) || activeLabel || probed[0].short_name;
-              const hash = active + '|' + JSON.stringify(probed);
-              if (hash !== lastModelsHash) {
-                lastModelsHash = hash;
-                post({ type: 'models', active_model: active, items: probed });
-              }
-            } else if (activeLabel && !lastModelsHash) {
-              const fallback = [{
-                id: activeLabel.toLowerCase().replace(/\s+/g, '_'),
-                short_name: activeLabel,
-                title: activeLabel,
-                subtitle: 'Aktif Gemini modeli',
-                selected: true,
-                locked: false
-              }];
-              const hash = activeLabel + '|' + JSON.stringify(fallback);
-              lastModelsHash = hash;
-              post({ type: 'models', active_model: activeLabel, items: fallback });
-            }
-          } finally {
-            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-            setTimeout(() => { probingModels = false; }, 1200);
+  async function openThinkingSubmenu(modelPanel) {
+    const trigger = findThinkingTriggerInPanel(modelPanel);
+    if (!trigger) return null;
+    const prePanels = new Set(collectOverlayMenuPanels());
+    const prePortals = snapshotBodyPortals();
+    try {
+      trigger.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+      trigger.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      clickSingleElement(trigger);
+    } catch (_) {}
+
+    let subPanel = null;
+    await waitUntil(() => {
+      const candidate = findOpenedMenuPanel(trigger, prePanels, prePortals);
+      if (candidate && candidate !== modelPanel && parseThinkingSubmenuPanel(candidate).length > 0) {
+        subPanel = candidate;
+        return true;
+      }
+      for (const p of collectOverlayMenuPanels()) {
+        if (p !== modelPanel && parseThinkingSubmenuPanel(p).length > 0) {
+          subPanel = p;
+          return true;
+        }
+      }
+      return false;
+    }, 650, 65);
+
+    if (!subPanel) {
+      try {
+        trigger.focus();
+        trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39, which: 39, bubbles: true, cancelable: true }));
+      } catch (_) {}
+      await waitUntil(() => {
+        const candidate = findOpenedMenuPanel(trigger, prePanels, prePortals);
+        if (candidate && candidate !== modelPanel && parseThinkingSubmenuPanel(candidate).length > 0) {
+          subPanel = candidate;
+          return true;
+        }
+        return false;
+      }, 450, 65);
+    }
+
+    return subPanel;
+  }
+
+  async function closeOpenMenus(btn) {
+    try {
+      const target = document.activeElement || document;
+      target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }));
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }));
+      const backdrop = document.querySelector('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing');
+      if (backdrop) backdrop.click();
+      if (btn && isButtonExpanded(btn)) {
+        await sleep(90);
+        if (isButtonExpanded(btn)) {
+          // Yalnızca Escape kapatamadıysa tekil click gönder; asla çifte olay basma
+          clickSingleElement(btn);
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// Base UI çifte tıklama (aç-kapa) tuzağı olmadan menüyü tekil adımlarla güvenli şekilde açar
+  /// ve her adım için kesin aşama teşhisi döndürür.
+  async function openModelMenuSafely(btn) {
+    const prePanels = new Set(collectOverlayMenuPanels());
+    const prePortals = snapshotBodyPortals();
+    const attempts = [];
+    let winningMethod = '';
+
+    const pollMenu = async (initialDelayMs, maxWaitMs) => {
+      if (initialDelayMs > 0) await sleep(initialDelayMs);
+      const deadline = Date.now() + maxWaitMs;
+      let lastPanel = null;
+      let lastParsed = { items: [], hasThinkingTrigger: false, rawRowCount: 0, rejectedReason: 'no_panel' };
+      while (true) {
+        const panel = findOpenedMenuPanel(btn, prePanels, prePortals);
+        if (panel) {
+          lastPanel = panel;
+          lastParsed = parseModelItemsFromPanel(panel);
+          if (lastParsed.items.length > 0) {
+            return { panel, parsed: lastParsed, expanded: isButtonExpanded(btn) };
           }
-        }, 320);
+        }
+        if (Date.now() >= deadline) break;
+        await sleep(50);
+      }
+      // aria-expanded="true" olduysa portalın DOM'a mount olması için ek kısa pencere tanı
+      if (isButtonExpanded(btn) && lastParsed.items.length === 0) {
+        const extraDeadline = Date.now() + 260;
+        while (Date.now() < extraDeadline) {
+          const panel = findOpenedMenuPanel(btn, prePanels, prePortals);
+          if (panel) {
+            lastPanel = panel;
+            lastParsed = parseModelItemsFromPanel(panel);
+            if (lastParsed.items.length > 0) {
+              return { panel, parsed: lastParsed, expanded: true };
+            }
+          }
+          await sleep(50);
+        }
+      }
+      return { panel: lastPanel, parsed: lastParsed, expanded: isButtonExpanded(btn) };
+    };
+
+    const buildResult = (res) => {
+      const ctrlIds = getControlledIds(btn);
+      const ctrlEl = getControlledElement(btn);
+      return {
+        panel: res.panel,
+        parsed: res.parsed,
+        expanded: isButtonExpanded(btn),
+        ctrlId: ctrlIds.join(',') || '-',
+        ctrlFound: !!ctrlEl,
+        method: winningMethod || (attempts.length > 0 ? attempts[attempts.length - 1] : 'none'),
+        attempts,
+        portalDelta: countNewBodyPortals(prePortals)
+      };
+    };
+
+    // Adım 0: Zaten açıksa asla tıklayıp kapatma!
+    if (isButtonExpanded(btn)) {
+      winningMethod = 'already_open';
+      const res = await pollMenu(40, 220);
+      return buildResult(res);
+    }
+
+    const methods = [
+      {
+        name: 'click',
+        run: async () => {
+          clickSingleElement(btn);
+        }
+      },
+      {
+        name: 'enter',
+        run: async () => {
+          try {
+            btn.focus();
+            btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+            btn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+          } catch (_) {}
+        }
+      },
+      {
+        name: 'space',
+        run: async () => {
+          try {
+            btn.focus();
+            btn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', keyCode: 32, which: 32, bubbles: true, cancelable: true }));
+            btn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', code: 'Space', keyCode: 32, which: 32, bubbles: true, cancelable: true }));
+          } catch (_) {}
+        }
+      },
+      {
+        name: 'ctrl_shift_m',
+        run: async () => {
+          try {
+            btn.focus();
+            const target = document.activeElement || document.body || document;
+            target.dispatchEvent(new KeyboardEvent('keydown', { key: 'M', code: 'KeyM', keyCode: 77, which: 77, ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+          } catch (_) {}
+        }
+      },
+      {
+        name: 'pointer',
+        run: async () => {
+          // Yalnızca pointerdown + pointerup (arkasından click gönderme!)
+          await dispatchPointerOnlyTap(btn);
+        }
+      },
+      {
+        name: 'arrow_down',
+        run: async () => {
+          try {
+            btn.focus();
+            btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, which: 40, bubbles: true, cancelable: true }));
+          } catch (_) {}
+        }
+      }
+    ];
+
+    let lastRes = { panel: null, parsed: { items: [], hasThinkingTrigger: false, rawRowCount: 0, rejectedReason: 'no_panel' }, expanded: false };
+    for (const m of methods) {
+      // KURAL: Menü bir kez açıldıysa (aria-expanded="true" veya panel geldi) ASLA ikinci bir açma olayı gönderme!
+      if (isButtonExpanded(btn) || lastRes.panel) {
+        break;
+      }
+      attempts.push(m.name);
+      await m.run();
+      lastRes = await pollMenu(170, 230);
+      if (lastRes.parsed.items.length > 0) {
+        winningMethod = m.name;
+        break;
+      }
+      if (lastRes.expanded || lastRes.panel) {
+        winningMethod = m.name;
+        break;
+      }
+    }
+
+    return buildResult(lastRes);
+  }
+
+  async function probeLiveModels(force, emitFailure) {
+    if (modelOpBusy) return;
+    modelOpBusy = true;
+    let activeBtn = null;
+    try {
+      // İlk denemede DOM henüz hidrate olmadıysa butonun belirmesini saf setTimeout ile bekle
+      await waitUntil(() => !!findModelSwitcherButton(), force ? 3200 : 1200, 100);
+      const btn = findModelSwitcherButton();
+      activeBtn = btn;
+      const vpInfo = `vp=${window.innerWidth}x${window.innerHeight} hid=${document.hidden}`;
+      if (!btn) {
+        if (emitFailure) {
+          const inputFound = !!findComposerInput();
+          const pageInfo = collectPageDiagTokens();
+          post({
+            type: 'models_sync_failed',
+            reason: `stage=find_btn btn=false input=${inputFound} ${pageInfo} ${vpInfo}`,
+            active_model: null,
+            diagnostic: collectComposerDiagnosticSummary()
+          });
+        }
         return;
       }
 
-      if (activeLabel && !lastModelsHash) {
-        const fallback = [{
-          id: activeLabel.toLowerCase().replace(/\s+/g, '_'),
-          short_name: activeLabel,
-          title: activeLabel,
-          subtitle: 'Aktif Gemini modeli',
-          selected: true,
-          locked: false
-        }];
-        lastModelsHash = activeLabel + '|' + JSON.stringify(fallback);
-        post({ type: 'models', active_model: activeLabel, items: fallback });
+      const activeLabel = extractShortModelLabel(btn);
+      const openInfo = await openModelMenuSafely(btn);
+      const panel = openInfo.panel;
+      const parsed = openInfo.parsed;
+
+      let detectedThinkingLevel = null;
+      const thinkingAvailable = parsed.hasThinkingTrigger;
+
+      if (panel && parsed.hasThinkingTrigger) {
+        const subPanel = await openThinkingSubmenu(panel);
+        if (subPanel) {
+          const levels = parseThinkingSubmenuPanel(subPanel);
+          const sel = levels.find(l => l.selected);
+          if (sel) detectedThinkingLevel = sel.key;
+        }
       }
-    } catch (_) {}
+
+      await closeOpenMenus(btn);
+
+      if (parsed.items.length > 0) {
+        const selectedItem = parsed.items.find(i => i.selected);
+        const active = activeLabel || (selectedItem && selectedItem.short_name) || parsed.items[0].short_name;
+        const hash = active + '|' + (detectedThinkingLevel || '') + '|' + thinkingAvailable + '|' + JSON.stringify(parsed.items);
+        modelsHydrated = true;
+        lastActiveModelSeen = active;
+        if (force || hash !== lastModelsHash) {
+          lastModelsHash = hash;
+          post({
+            type: 'models',
+            active_model: active,
+            items: parsed.items,
+            thinking_level: detectedThinkingLevel,
+            thinking_available: thinkingAvailable
+          });
+        }
+      } else if (emitFailure) {
+        const stage = (!openInfo.expanded && !panel) ? 'open_menu' : 'read_items';
+        const reason = `stage=${stage} btn=true exp=${openInfo.expanded} ctrl=${openInfo.ctrlId} panel=${!!panel} rows=${parsed.rawRowCount} items=0 rej=${parsed.rejectedReason || 'none'} try=${openInfo.attempts.join(',') || openInfo.method} p+=${openInfo.portalDelta} ${vpInfo}`;
+        if (activeLabel) lastActiveModelSeen = activeLabel;
+        post({
+          type: 'models_sync_failed',
+          reason,
+          active_model: activeLabel || null,
+          diagnostic: reason + ' | ' + collectComposerDiagnosticSummary()
+        });
+      }
+    } catch (err) {
+      await closeOpenMenus(activeBtn);
+      if (emitFailure) {
+        const msg = String(err && err.message ? err.message : err).slice(0, 120);
+        post({
+          type: 'models_sync_failed',
+          reason: `stage=exception err=${msg} vp=${window.innerWidth}x${window.innerHeight} hid=${document.hidden}`,
+          active_model: extractShortModelLabel(activeBtn) || null,
+          diagnostic: collectComposerDiagnosticSummary()
+        });
+      }
+    } finally {
+      setTimeout(() => { modelOpBusy = false; }, 120);
+    }
   }
 
-  function selectModelInWeb(targetName) {
+  function syncLiveModels(allowMenuProbe) {
+    if (modelOpBusy) return;
+    const btn = findModelSwitcherButton();
+    const curLabel = extractShortModelLabel(btn);
+    // Sayfadaki gerçek aktif model (ör. Neon) son bilinen değerden farklıysa hemen taze tarama başlat
+    if (curLabel && curLabel !== lastActiveModelSeen) {
+      probeLiveModels(true, false);
+      return;
+    }
+    if (!allowMenuProbe && modelsHydrated) return;
+    if (allowMenuProbe) {
+      probeLiveModels(false, false);
+    }
+  }
+
+  async function refreshModelsNow() {
+    // Arka plan senkronizasyonu sürüyorsa yenileme isteğini asla sessizce düşürme; kilidin açılmasını bekle
+    if (modelOpBusy) {
+      const released = await waitUntil(() => !modelOpBusy, 3000, 60);
+      if (!released) {
+        modelOpBusy = false;
+      }
+    }
+    lastModelsHash = '';
+    await probeLiveModels(true, true);
+  }
+
+  async function selectModelInWeb(requestId, targetName) {
+    await waitUntil(() => !modelOpBusy, 2500, 60);
+    modelOpBusy = true;
     try {
+      await waitUntil(() => !!findModelSwitcherButton(), 2000, 100);
       const btn = findModelSwitcherButton();
-      if (!btn) return;
-      const preExistingPanels = new Set(collectOverlayMenuPanels());
-      btn.click();
-      setTimeout(() => {
-        const panel = findOpenedModelPanel(btn, preExistingPanels);
-        const validItems = parseModelItemsFromPanel(panel);
-        if (!panel || validItems.length === 0) {
-          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-          return;
-        }
-        const menuEls = Array.from(panel.querySelectorAll(
-          '.mat-mdc-menu-content button, button[role="menuitem"], button[role="menuitemradio"], [role="menuitem"], [role="menuitemradio"], [role="option"]'
-        ));
-        const norm = (targetName || '').trim().toLocaleLowerCase('tr-TR');
-        const match = menuEls.find((el) => {
-          const lines = extractCleanTextLines(el);
-          if (lines.length === 0 || isDisallowedModelActionLabel(lines[0])) return false;
-          return lines.some(l => l.toLocaleLowerCase('tr-TR').includes(norm));
+      if (!btn) {
+        post({
+          type: 'model_selection_result',
+          request_id: requestId,
+          requested_model: targetName,
+          actual_model: '',
+          succeeded: false,
+          items: [],
+          thinking_level: null,
+          thinking_available: false,
+          reason: 'stage=select_find_btn btn=false'
         });
-        if (match) {
-          match.click();
-          setTimeout(() => syncLiveModels(false), 300);
-        } else {
-          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+        return;
+      }
+
+      const openInfo = await openModelMenuSafely(btn);
+      const panel = openInfo.panel;
+      const parsedBefore = openInfo.parsed;
+      if (!panel || parsedBefore.items.length === 0) {
+        const currentActual = extractShortModelLabel(btn);
+        await closeOpenMenus(btn);
+        post({
+          type: 'model_selection_result',
+          request_id: requestId,
+          requested_model: targetName,
+          actual_model: currentActual,
+          succeeded: false,
+          items: [],
+          thinking_level: null,
+          thinking_available: false,
+          reason: `stage=select_open exp=${openInfo.expanded} ctrl=${openInfo.ctrlId} rows=${parsedBefore.rawRowCount}`
+        });
+        return;
+      }
+
+      const normTarget = normalizeModelToken(targetName);
+      const rows = collectClickableRowsInPanel(panel);
+      const matchEl = rows.find((el) => {
+        let lines = extractCleanTextLines(el);
+        if (lines.length === 0) lines = extractFlexibleTextLines(el);
+        if (lines.length === 0 || isChatContextActionLabel(lines[0]) || isDisallowedModelActionLabel(lines[0])) return false;
+        if (THINKING_TRIGGER_RE.test(lines.join(' ')) || UPGRADE_ROW_RE.test(lines[0])) return false;
+        return lines.some(l => {
+          const nl = normalizeModelToken(l);
+          return nl === normTarget || nl.includes(normTarget) || normTarget.includes(nl);
+        });
+      });
+
+      if (!matchEl || isRowLocked(matchEl)) {
+        const currentActual = (parsedBefore.items.find(i => i.selected)?.short_name) || extractShortModelLabel(btn);
+        await closeOpenMenus(btn);
+        post({
+          type: 'model_selection_result',
+          request_id: requestId,
+          requested_model: targetName,
+          actual_model: currentActual,
+          succeeded: false,
+          items: parsedBefore.items,
+          thinking_level: null,
+          thinking_available: parsedBefore.hasThinkingTrigger,
+          reason: matchEl ? 'Seçilen model bu hesap planında kilitli.' : 'Hedef model menüde bulunamadı.'
+        });
+        return;
+      }
+
+      // 1. Seçilen Base UI menü satırına tekil temiz tıklama gönder
+      clickSingleElement(matchEl);
+
+      // 2. DOM'un güncellenmesini bekle ve buton metninden + menüden GERİ OKU (readback verification)
+      await sleep(340);
+      await waitUntil(() => {
+        const freshBtn = findModelSwitcherButton();
+        const lbl = normalizeModelToken(extractShortModelLabel(freshBtn));
+        return lbl.length > 0 && (lbl === normTarget || lbl.includes(normTarget));
+      }, 1200, 90);
+
+      const freshBtn = findModelSwitcherButton();
+      const readbackLabel = extractShortModelLabel(freshBtn);
+      let verifiedItems = parsedBefore.items;
+      let verifiedThinkingLevel = null;
+      let verifiedThinkingAvail = parsedBefore.hasThinkingTrigger;
+
+      if (freshBtn) {
+        await closeOpenMenus(freshBtn);
+        await sleep(140);
+        const verifyOpen = await openModelMenuSafely(freshBtn);
+        const verifyPanel = verifyOpen.panel;
+        const parsedAfter = verifyOpen.parsed;
+        if (parsedAfter.items.length > 0) {
+          verifiedItems = parsedAfter.items;
+          verifiedThinkingAvail = parsedAfter.hasThinkingTrigger;
+          if (verifyPanel && parsedAfter.hasThinkingTrigger) {
+            const sub = await openThinkingSubmenu(verifyPanel);
+            if (sub) {
+              const selLvl = parseThinkingSubmenuPanel(sub).find(l => l.selected);
+              if (selLvl) verifiedThinkingLevel = selLvl.key;
+            }
+          }
         }
-      }, 260);
-    } catch (_) {}
+        await closeOpenMenus(freshBtn);
+      }
+
+      const verifiedSelected = verifiedItems.find(i => i.selected);
+      const actualModel = readbackLabel || (verifiedSelected && verifiedSelected.short_name) || '';
+      const normActual = normalizeModelToken(actualModel);
+      const normSelTitle = verifiedSelected ? normalizeModelToken(verifiedSelected.title) : '';
+      const succeeded =
+        (normActual.length > 0 && (normActual === normTarget || normActual.includes(normTarget) || normTarget.includes(normActual))) ||
+        (normSelTitle.length > 0 && (normSelTitle === normTarget || normSelTitle.includes(normTarget)));
+
+      lastModelsHash = actualModel + '|' + (verifiedThinkingLevel || '') + '|' + verifiedThinkingAvail + '|' + JSON.stringify(verifiedItems);
+      if (actualModel) lastActiveModelSeen = actualModel;
+      modelsHydrated = verifiedItems.length > 0;
+
+      post({
+        type: 'model_selection_result',
+        request_id: requestId,
+        requested_model: targetName,
+        actual_model: actualModel,
+        succeeded,
+        items: verifiedItems,
+        thinking_level: verifiedThinkingLevel,
+        thinking_available: verifiedThinkingAvail,
+        reason: succeeded ? null : 'Gemini arayüzü model değişimini onaylamadı.'
+      });
+    } catch (err) {
+      await closeOpenMenus(null);
+      post({
+        type: 'model_selection_result',
+        request_id: requestId,
+        requested_model: targetName,
+        actual_model: extractShortModelLabel(findModelSwitcherButton()),
+        succeeded: false,
+        items: [],
+        thinking_level: null,
+        thinking_available: false,
+        reason: String(err && err.message ? err.message : err)
+      });
+    } finally {
+      setTimeout(() => { modelOpBusy = false; }, 140);
+    }
+  }
+
+  async function selectThinkingLevelInWeb(requestId, targetLevelKey) {
+    await waitUntil(() => !modelOpBusy, 2500, 60);
+    modelOpBusy = true;
+    try {
+      await waitUntil(() => !!findModelSwitcherButton(), 2000, 100);
+      const btn = findModelSwitcherButton();
+      if (!btn) {
+        post({
+          type: 'thinking_level_result',
+          request_id: requestId,
+          requested_level: targetLevelKey,
+          actual_level: null,
+          succeeded: false,
+          reason: 'stage=thinking_find_btn btn=false'
+        });
+        return;
+      }
+
+      const openInfo = await openModelMenuSafely(btn);
+      const panel = openInfo.panel;
+      if (!panel) {
+        await closeOpenMenus(btn);
+        post({
+          type: 'thinking_level_result',
+          request_id: requestId,
+          requested_level: targetLevelKey,
+          actual_level: null,
+          succeeded: false,
+          reason: `stage=thinking_open exp=${openInfo.expanded} ctrl=${openInfo.ctrlId}`
+        });
+        return;
+      }
+
+      const subPanel = await openThinkingSubmenu(panel);
+      if (!subPanel) {
+        await closeOpenMenus(btn);
+        post({
+          type: 'thinking_level_result',
+          request_id: requestId,
+          requested_level: targetLevelKey,
+          actual_level: null,
+          succeeded: false,
+          reason: 'Aktif modelde düşünme düzeyi alt menüsü bulunamadı.'
+        });
+        return;
+      }
+
+      const optionsBefore = parseThinkingSubmenuPanel(subPanel);
+      const targetOpt = optionsBefore.find(o => o.key === targetLevelKey);
+      if (!targetOpt) {
+        const curSel = optionsBefore.find(o => o.selected);
+        await closeOpenMenus(btn);
+        post({
+          type: 'thinking_level_result',
+          request_id: requestId,
+          requested_level: targetLevelKey,
+          actual_level: curSel ? curSel.key : null,
+          succeeded: false,
+          reason: 'İstenen düşünme düzeyi menüde bulunamadı.'
+        });
+        return;
+      }
+
+      // 1. Hedef düşünme düzeyine tekil temiz tıklama gönder
+      clickSingleElement(targetOpt.el);
+      await sleep(340);
+      await closeOpenMenus(btn);
+      await sleep(160);
+
+      // 2. Canlı DOM'dan geri oku (readback verification)
+      let verifiedLevel = null;
+      const freshBtn = findModelSwitcherButton();
+      if (freshBtn) {
+        const vOpen = await openModelMenuSafely(freshBtn);
+        if (vOpen.panel) {
+          const vSub = await openThinkingSubmenu(vOpen.panel);
+          if (vSub) {
+            const selAfter = parseThinkingSubmenuPanel(vSub).find(o => o.selected);
+            if (selAfter) verifiedLevel = selAfter.key;
+          }
+        }
+        await closeOpenMenus(freshBtn);
+      }
+
+      const succeeded = verifiedLevel === targetLevelKey;
+      post({
+        type: 'thinking_level_result',
+        request_id: requestId,
+        requested_level: targetLevelKey,
+        actual_level: verifiedLevel,
+        succeeded,
+        reason: succeeded ? null : 'Gemini arayüzü düşünme düzeyi değişimini onaylamadı.'
+      });
+    } catch (err) {
+      await closeOpenMenus(null);
+      post({
+        type: 'thinking_level_result',
+        request_id: requestId,
+        requested_level: targetLevelKey,
+        actual_level: null,
+        succeeded: false,
+        reason: String(err && err.message ? err.message : err)
+      });
+    } finally {
+      setTimeout(() => { modelOpBusy = false; }, 140);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1771,20 +3130,23 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     if (authed) {
       syncUserProfile();
       syncConversations();
-      syncLiveModels(!!allowModelProbe);
+      syncLiveModels(!!allowModelProbe || !modelsHydrated);
     }
   }
 
   // SPA hidrasyonunu yakalamak için kademeli eşitleme + DOM gözlemcisi
   let bgDebounce = null;
   const startBackgroundHydrationWatcher = () => {
-    [1000, 2400, 4800, 8500].forEach((ms, idx) => {
-      setTimeout(() => syncAll(idx === 1 || idx === 3), ms);
+    [700, 1800, 3800, 7200].forEach((ms) => {
+      setTimeout(() => syncAll(!modelsHydrated), ms);
     });
     if (document.body) {
       const obs = new MutationObserver(() => {
         if (bgDebounce) clearTimeout(bgDebounce);
-        bgDebounce = setTimeout(() => syncAll(false), 1200);
+        bgDebounce = setTimeout(() => {
+          if (modelOpBusy || sidebarPagingBusy) return;
+          syncAll(!modelsHydrated);
+        }, 1000);
       });
       obs.observe(document.body, { childList: true, subtree: true });
     }
@@ -1794,10 +3156,16 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     sendPrompt,
     stopGeneration,
     syncConversations,
-    syncAll: () => syncAll(true),
+    loadMoreConversations,
+    refreshModels: refreshModelsNow,
+    syncAll: () => {
+      initialHistoryHydrated = false;
+      syncAll(true);
+    },
     selectConversation,
     observeLoadedConversation: (reqId, rid) => observeLoadedConversation(reqId, rid, '', false),
     selectModel: selectModelInWeb,
+    selectThinkingLevel: selectThinkingLevelInWeb,
     fetchMedia,
     newChat: () => {
       activeLoadRequestId = 0;
@@ -1812,6 +3180,34 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     startBackgroundHydrationWatcher();
   }
 })();"#;
+
+/// Canlı DOM geri okumasından (readback) dönen gerçek model adı ile istenen modelin
+/// gerçekten uyuşup uyuşmadığını Türkçe karakter uyumlu olarak doğrular.
+pub fn does_verified_model_match(
+    requested: &str,
+    actual: &str,
+    models: &[LiveModelOption],
+) -> bool {
+    let req = crate::backend::session::tr_lower(requested.trim());
+    let act = crate::backend::session::tr_lower(actual.trim());
+    if req.is_empty() || act.is_empty() {
+        return false;
+    }
+    if req == act || act.contains(&req) || req.contains(&act) {
+        return true;
+    }
+    // Seçili (checkmark'lı) model satırının başlığı veya kısa adı istenen modelle örtüşüyorsa teyit et
+    if let Some(sel) = models.iter().find(|m| m.selected) {
+        let sel_short = crate::backend::session::tr_lower(sel.short_name.trim());
+        let sel_title = crate::backend::session::tr_lower(sel.title.trim());
+        if (!sel_short.is_empty() && (sel_short == req || sel_short.contains(&req)))
+            || (!sel_title.is_empty() && (sel_title == req || sel_title.contains(&req)))
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// `WebMessageReceived` köprü (IPC) mesajlarının yalnızca resmi `https://gemini.google.com`
 /// kökeninden geldiğini doğrular; üçüncü parti iframe'ler veya sahte origin'ler reddedilir.
@@ -1859,25 +3255,90 @@ pub fn is_allowed_webview_navigation_url(raw_uri: &str) -> bool {
     ) {
         return true;
     }
-    // Bölgesel Google oturum çerez eşitleme alanları (örn. accounts.google.com.tr, accounts.google.de)
-    if let Some(suffix) = host_lower.strip_prefix("accounts.google.") {
-        let parts: Vec<&str> = suffix.split('.').collect();
-        if (parts.len() == 1 || parts.len() == 2)
-            && parts
-                .iter()
-                .all(|p| (2..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_lowercase()))
-        {
-            return true;
+    // Bölgesel Google oturum ve onay alanları (örn. accounts.google.com.tr, consent.google.com.tr, www.google.com.tr)
+    for prefix in ["accounts.google.", "consent.google.", "www.google."] {
+        if let Some(suffix) = host_lower.strip_prefix(prefix) {
+            let parts: Vec<&str> = suffix.split('.').collect();
+            if (parts.len() == 1 || parts.len() == 2)
+                && parts
+                    .iter()
+                    .all(|p| (2..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_lowercase()))
+            {
+                return true;
+            }
         }
     }
     false
+}
+
+/// URL'nin aktif Google Gemini sohbet uygulaması rotasında (`/app` veya `/u/<n>/app`) olup olmadığını kontrol eder.
+pub fn is_gemini_app_route(raw_uri: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_uri.trim()) else {
+        return false;
+    };
+    if !parsed.scheme().eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if !parsed
+        .host_str()
+        .map(|h| h.eq_ignore_ascii_case("gemini.google.com"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let path = parsed.path();
+    if path == "/app" || path.starts_with("/app/") {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("/u/") {
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            let after_idx = &rest[digits_len..];
+            return after_idx == "/app" || after_idx.starts_with("/app/");
+        }
+    }
+    false
+}
+
+/// URL'nin Google giriş veya çerez onay ekranına yönlenip yönlenmediğini kontrol eder.
+pub fn is_auth_or_consent_uri(raw_uri: &str) -> bool {
+    let lower = raw_uri.trim().to_ascii_lowercase();
+    lower.contains("accounts.google.")
+        || lower.contains("servicelogin")
+        || lower.contains("consent.google.")
+}
+
+/// Sorgu (query), parça (hash) ve kullanıcı bilgisi olmadan yalnızca güvenli `host+pathname` üretir.
+pub fn safe_host_and_path(raw_uri: &str) -> String {
+    let trimmed = raw_uri.trim();
+    if trimmed.is_empty() {
+        return "none".to_owned();
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return "about:blank".to_owned();
+    }
+    match url::Url::parse(trimmed) {
+        Ok(parsed) => {
+            let host = parsed.host_str().unwrap_or("");
+            let path = parsed.path();
+            if host.is_empty() {
+                "unknown".to_owned()
+            } else {
+                format!("{host}{path}")
+            }
+        }
+        Err(_) => "invalid".to_owned(),
+    }
 }
 
 #[cfg(windows)]
 mod win_impl {
     use super::*;
     use base64::Engine;
-    use super::{is_allowed_bridge_origin, is_allowed_webview_navigation_url};
+    use super::{
+        is_allowed_bridge_origin, is_allowed_webview_navigation_url, is_auth_or_consent_uri,
+        is_gemini_app_route, safe_host_and_path,
+    };
     use std::cell::RefCell;
     use std::rc::Rc;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -1907,10 +3368,19 @@ mod win_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
         GetMessageW, GetWindowLongPtrW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        SetWindowLongPtrW, ShowWindow, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, MSG,
-        SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW, WS_EX_APPWINDOW,
-        WS_OVERLAPPEDWINDOW,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE,
+        MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW,
+        SW_SHOWNOACTIVATE, WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW, WS_EX_APPWINDOW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
     };
+
+    /// Gizli WebView2 penceresini `SetIsVisible(false)` ile uyutup Chromium portal/rAF
+    /// motorunu dondurmak yerine ekran dışında (`-32000, -32000`, `TOOLWINDOW | NOACTIVATE`)
+    /// canlı tutarak Base UI açılır menülerinin ve zamanlayıcıların sorunsuz çalışmasını sağlar.
+    const HIDDEN_HOST_X: i32 = -32000;
+    const HIDDEN_HOST_Y: i32 = -32000;
+    const HIDDEN_HOST_W: i32 = 1366;
+    const HIDDEN_HOST_H: i32 = 940;
 
     struct StaContext {
         hwnd: HWND,
@@ -1929,6 +3399,8 @@ mod win_impl {
         active_load_target: Option<(u64, String)>,
         /// Aktif yanıt akışının tur kimliği (URL /app/<id> olduğunda yerel sohbetle birleştirilir).
         active_stream_turn_id: Option<u64>,
+        /// Gizli WebView2 `/app` dışındayken model yenileme istendiyse gezinti sonrası otomatik tetiklenir.
+        pending_model_refresh_after_nav: bool,
     }
 
     impl StaContext {
@@ -1940,15 +3412,42 @@ mod win_impl {
         fn set_window_visible(&mut self, visible: bool) {
             self.auth_visible = visible;
             unsafe {
-                let _ = ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE });
                 if visible {
+                    SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, WS_EX_APPWINDOW.0 as isize);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        100,
+                        80,
+                        1280,
+                        880,
+                        SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+                    let _ = ShowWindow(self.hwnd, SW_SHOW);
                     let _ = SetForegroundWindow(self.hwnd);
+                } else {
+                    SetWindowLongPtrW(
+                        self.hwnd,
+                        GWL_EXSTYLE,
+                        (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 as isize,
+                    );
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        HIDDEN_HOST_X,
+                        HIDDEN_HOST_Y,
+                        HIDDEN_HOST_W,
+                        HIDDEN_HOST_H,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 }
             }
             self.resize_controller_to_client();
             if let Some(ctrl) = &self.controller {
                 unsafe {
-                    let _ = ctrl.SetIsVisible(visible);
+                    // Chromium'un portal/DOM motorunu dondurmaması için her zaman görünür-aktif tut
+                    let _ = ctrl.SetIsVisible(true);
                 }
             }
             self.emit(BridgeEvent::AuthWindowVisibilityChanged(visible));
@@ -1956,19 +3455,25 @@ mod win_impl {
 
         fn resize_controller_to_client(&self) {
             if let Some(ctrl) = &self.controller {
-                let mut rc = RECT::default();
+                let mut rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1366,
+                    bottom: 920,
+                };
                 unsafe {
-                    if GetClientRect(self.hwnd, &mut rc).is_ok() {
-                        // Gizliyken bile geniş masaüstü düzenini (1280×860) koru ki
-                        // Gemini sol kenar çubuğu daraltılmadan tüm sohbet listesini render etsin.
-                        if rc.right - rc.left < 1100 || rc.bottom - rc.top < 720 {
-                            rc.left = 0;
-                            rc.top = 0;
-                            rc.right = 1280;
-                            rc.bottom = 860;
-                        }
-                        let _ = ctrl.SetBounds(rc);
+                    if self.auth_visible
+                        && GetClientRect(self.hwnd, &mut rc).is_ok()
+                        && (rc.right - rc.left < 640 || rc.bottom - rc.top < 480)
+                    {
+                        rc = RECT {
+                            left: 0,
+                            top: 0,
+                            right: 1280,
+                            bottom: 860,
+                        };
                     }
+                    let _ = ctrl.SetBounds(rc);
                 }
             }
         }
@@ -1981,6 +3486,31 @@ mod win_impl {
             let handler = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
             unsafe {
                 let _ = wv.ExecuteScript(PCWSTR(wide.as_ptr()), &handler);
+            }
+        }
+
+        fn current_source_uri(&self) -> String {
+            let Some(wv) = &self.webview else {
+                return String::new();
+            };
+            let mut uri_raw = PWSTR::null();
+            if unsafe { wv.Source(&mut uri_raw) }.is_ok() {
+                take_pwstr(uri_raw)
+            } else {
+                String::new()
+            }
+        }
+
+        fn navigate_to_gemini_app(&self) {
+            let Some(wv) = &self.webview else {
+                return;
+            };
+            let wide: Vec<u16> = GEMINI_HOME_URL
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let _ = wv.Navigate(PCWSTR(wide.as_ptr()));
             }
         }
 
@@ -2158,18 +3688,50 @@ mod win_impl {
                         ));
                     }
                 }
-                BridgeCommand::SelectModel { model_name } => {
+                BridgeCommand::LoadMoreConversations { request_id } => {
+                    self.execute_js(&format!(
+                        "window.__geminiDesktop && window.__geminiDesktop.loadMoreConversations({request_id});"
+                    ));
+                }
+                BridgeCommand::RefreshModels => {
+                    let cur_uri = self.current_source_uri();
+                    if is_auth_or_consent_uri(&cur_uri) {
+                        self.pending_model_refresh_after_nav = false;
+                        self.emit(BridgeEvent::StatusChanged(BridgeStatus::AuthRequired));
+                        self.emit(BridgeEvent::ModelsSyncFailed {
+                            reason: format!(
+                                "stage=auth_required url={}",
+                                safe_host_and_path(&cur_uri)
+                            ),
+                            active_model: None,
+                        });
+                    } else if !is_gemini_app_route(&cur_uri) {
+                        // about:blank veya gemini.google.com/ kökündeysek doğrudan /app'e git ve
+                        // yükleme tamamlanır tamamlanmaz canlı model taramasını tetikle
+                        self.pending_model_refresh_after_nav = true;
+                        self.navigate_to_gemini_app();
+                    } else {
+                        self.sync_cookies();
+                        self.execute_js(
+                            "window.__geminiDesktop && window.__geminiDesktop.refreshModels();",
+                        );
+                    }
+                }
+                BridgeCommand::SelectModel {
+                    request_id,
+                    model_name,
+                } => {
                     if let Ok(json_name) = serde_json::to_string(&model_name) {
                         self.execute_js(&format!(
-                            "window.__geminiDesktop && window.__geminiDesktop.selectModel({json_name});"
+                            "window.__geminiDesktop && window.__geminiDesktop.selectModel({request_id}, {json_name});"
                         ));
                     }
                 }
-                BridgeCommand::SelectThinkingLevel { level } => {
-                    let label = level.title_tr();
-                    if let Ok(json_lvl) = serde_json::to_string(label) {
+                BridgeCommand::SelectThinkingLevel { request_id, level } => {
+                    let key = level.as_key();
+                    if let Ok(json_lvl) = serde_json::to_string(key) {
                         self.execute_js(&format!(
-                            "window.__geminiDesktop && window.__geminiDesktop.selectModel({json_lvl});"
+                            "window.__geminiDesktop && window.__geminiDesktop.selectThinkingLevel({request_id}, {json_lvl});"
                         ));
                     }
                 }
@@ -2191,6 +3753,12 @@ mod win_impl {
                 }
                 BridgeCommand::SetAuthWindowVisible(visible) => {
                     self.set_window_visible(visible);
+                    if !visible {
+                        let cur_uri = self.current_source_uri();
+                        if !is_gemini_app_route(&cur_uri) && !is_auth_or_consent_uri(&cur_uri) {
+                            self.navigate_to_gemini_app();
+                        }
+                    }
                 }
                 BridgeCommand::ReloadSession => {
                     if let Some(wv) = &self.webview {
@@ -2320,7 +3888,15 @@ mod win_impl {
                     if let Ok(mut guard) = ctx_cell.try_borrow_mut() {
                         guard.set_window_visible(false);
                         guard.sync_cookies();
-                        guard.execute_js("window.__geminiDesktop && window.__geminiDesktop.syncAll();");
+                        let cur_uri = guard.current_source_uri();
+                        if !is_gemini_app_route(&cur_uri) && !is_auth_or_consent_uri(&cur_uri) {
+                            guard.pending_model_refresh_after_nav = true;
+                            guard.navigate_to_gemini_app();
+                        } else {
+                            guard.execute_js(
+                                "window.__geminiDesktop && window.__geminiDesktop.syncAll();",
+                            );
+                        }
                     }
                     return LRESULT(0);
                 }
@@ -2370,17 +3946,19 @@ mod win_impl {
             RegisterClassW(&wc);
         }
 
-        // Geniş masaüstü boyutu (1280×860): gizli modda bile Gemini sol kenar çubuğu açık hidrate olur.
+        // Geniş masaüstü boyutu (1366×940) ve ekran dışı TOOLWINDOW | NOACTIVATE yerleşimi:
+        // görev çubuğunda veya Alt+Tab'da görünmeden, odak çalmadan Chromium portal/DOM motorunu
+        // uyanık tutar ve Gemini'nin masaüstü düzenini (composer model düğmesi + sol menü) korur.
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_APPWINDOW,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class_name,
                 w!("Google Gemini Oturum Aç — İzole Profil"),
                 WS_OVERLAPPEDWINDOW,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                1280,
-                860,
+                HIDDEN_HOST_X,
+                HIDDEN_HOST_Y,
+                HIDDEN_HOST_W,
+                HIDDEN_HOST_H,
                 None,
                 None,
                 Some(hinstance.into()),
@@ -2398,7 +3976,7 @@ mod win_impl {
         };
 
         unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         host_hwnd_out.store(hwnd.0 as isize, Ordering::Release);
 
@@ -2416,6 +3994,7 @@ mod win_impl {
             latest_load_request_id: 0,
             active_load_target: None,
             active_stream_turn_id: None,
+            pending_model_refresh_after_nav: false,
         }));
 
         let state_raw_ptr = Rc::as_ptr(&state) as isize;
@@ -2431,10 +4010,10 @@ mod win_impl {
 
         let options = CoreWebView2EnvironmentOptions::default();
         unsafe {
-            // Gizlilik & telemetri sertleştirmesi: kilitlenme raporları, arka plan ağ ping'leri,
-            // bileşen güncellemeleri ve tarayıcı eşitleme tamamen devre dışı.
+            // Gizlilik & telemetri sertleştirmesi + ekran dışı pencerede Base UI portal ve
+            // zamanlayıcıların Chromium tarafından dondurulmasını engelleyen bayraklar.
             options.set_additional_browser_arguments(
-                "--disable-features=msWebOOUI,msPdfOOUI --autoplay-policy=no-user-gesture-required --disable-breakpad --disable-crash-reporter --no-pings --disable-background-networking --disable-component-update --disable-sync"
+                "--disable-features=msWebOOUI,msPdfOOUI --autoplay-policy=no-user-gesture-required --disable-breakpad --disable-crash-reporter --no-pings --disable-background-networking --disable-component-update --disable-sync --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows"
                     .to_owned(),
             );
         }
@@ -2473,7 +4052,8 @@ mod win_impl {
                         };
 
                         unsafe {
-                            let _ = ctrl.SetIsVisible(false);
+                            // Ekran dışı TOOLWINDOW üzerinde aktif kal ki Chromium portal/rAF durmasın
+                            let _ = ctrl.SetIsVisible(true);
                         }
 
                         let Ok(webview) = (unsafe { ctrl.CoreWebView2() }) else {
@@ -2614,7 +4194,7 @@ mod win_impl {
                         let nav_handler = NavigationCompletedEventHandler::create(Box::new(
                             move |wv_opt, _| {
                                 if let Some(wv) = wv_opt {
-                                    inspect_current_url(&state_nav, &wv);
+                                    inspect_current_url(&state_nav, &wv, true);
                                 }
                                 Ok(())
                             },
@@ -2628,7 +4208,7 @@ mod win_impl {
                         let src_handler = SourceChangedEventHandler::create(Box::new(
                             move |wv_opt, _| {
                                 if let Some(wv) = wv_opt {
-                                    inspect_current_url(&state_src, &wv);
+                                    inspect_current_url(&state_src, &wv, false);
                                 }
                                 Ok(())
                             },
@@ -2731,7 +4311,11 @@ mod win_impl {
         }
     }
 
-    fn inspect_current_url(state: &Rc<RefCell<StaContext>>, wv: &ICoreWebView2) {
+    fn inspect_current_url(
+        state: &Rc<RefCell<StaContext>>,
+        wv: &ICoreWebView2,
+        is_completed: bool,
+    ) {
         let mut uri_raw = PWSTR::null();
         if unsafe { wv.Source(&mut uri_raw) }.is_err() {
             return;
@@ -2740,14 +4324,37 @@ mod win_impl {
         let lower = uri.to_ascii_lowercase();
         tracing::debug!("WebView2 gezindi: {}", scrub_url(&uri));
 
-        if lower.contains("accounts.google.com") || lower.contains("servicelogin") {
-            state
-                .borrow()
-                .emit(BridgeEvent::StatusChanged(BridgeStatus::AuthRequired));
+        if is_auth_or_consent_uri(&uri) {
+            let mut ctx = state.borrow_mut();
+            ctx.emit(BridgeEvent::StatusChanged(BridgeStatus::AuthRequired));
+            if is_completed && ctx.pending_model_refresh_after_nav {
+                ctx.pending_model_refresh_after_nav = false;
+                ctx.emit(BridgeEvent::ModelsSyncFailed {
+                    reason: format!("stage=auth_required url={}", safe_host_and_path(&uri)),
+                    active_model: None,
+                });
+            }
         } else if lower.starts_with("https://gemini.google.com") {
-            let ctx = state.borrow();
+            let mut ctx = state.borrow_mut();
+            ctx.resize_controller_to_client();
             ctx.sync_cookies();
             ctx.execute_js("window.__geminiDesktop && window.__geminiDesktop.syncAll();");
+
+            if is_completed && ctx.pending_model_refresh_after_nav {
+                if is_gemini_app_route(&uri) {
+                    ctx.pending_model_refresh_after_nav = false;
+                    ctx.execute_js(
+                        "window.__geminiDesktop && window.__geminiDesktop.refreshModels();",
+                    );
+                } else {
+                    // /app yönlendirmesi yine de /app dışına düştüyse sonsuz döngüye girmeden teşhis bildir
+                    ctx.pending_model_refresh_after_nav = false;
+                    ctx.emit(BridgeEvent::ModelsSyncFailed {
+                        reason: format!("stage=not_app_route url={}", safe_host_and_path(&uri)),
+                        active_model: None,
+                    });
+                }
+            }
 
             if let Some(remote_id) = extract_remote_id_from_uri(&uri) {
                 // Aktif yeni sohbet akışı sırasında URL /app/<id> olduysa hemen yerel sohbetle birleştir
@@ -2846,7 +4453,7 @@ mod win_impl {
                     title,
                 });
             }
-            IncomingWebMessage::Conversations { items } => {
+            IncomingWebMessage::Conversations { items, has_more } => {
                 let mapped = items
                     .into_iter()
                     .map(|c| RemoteConversationItem {
@@ -2855,9 +4462,31 @@ mod win_impl {
                         pinned: c.pinned,
                     })
                     .collect();
-                state
-                    .borrow()
-                    .emit(BridgeEvent::ConversationsSynced(mapped));
+                state.borrow().emit(BridgeEvent::ConversationsSynced {
+                    items: mapped,
+                    has_more,
+                });
+            }
+            IncomingWebMessage::ConversationsPage {
+                request_id,
+                items,
+                added_count,
+                has_more,
+            } => {
+                let mapped = items
+                    .into_iter()
+                    .map(|c| RemoteConversationItem {
+                        remote_id: c.id,
+                        title: c.title,
+                        pinned: c.pinned,
+                    })
+                    .collect();
+                state.borrow().emit(BridgeEvent::ConversationsPageLoaded {
+                    request_id,
+                    items: mapped,
+                    added_count,
+                    has_more,
+                });
             }
             IncomingWebMessage::ConversationLoaded {
                 request_id,
@@ -2934,6 +4563,81 @@ mod win_impl {
             IncomingWebMessage::Models {
                 active_model,
                 items,
+                thinking_level,
+                thinking_available,
+            } => {
+                let raw_count = items.len();
+                let raw_models: Vec<LiveModelOption> = items
+                    .into_iter()
+                    .map(|m| LiveModelOption {
+                        id: m.id,
+                        short_name: m.short_name,
+                        title: m.title,
+                        subtitle: m.subtitle,
+                        selected: m.selected,
+                        locked: m.locked,
+                    })
+                    .collect();
+                let models = sanitize_live_models(raw_models);
+                // Kirli bir bağlam menüsü geldiyse (Paylaş/Sabitle/Sil vb.) listeyi ezme;
+                // ancak sessizce yutup zaman aşımına düşmek yerine aşama teşhisi bildir.
+                if models.is_empty() {
+                    let diag = format!(
+                        "stage=rust_sanitize raw={raw_count} active={}",
+                        scrub(&active_model)
+                    );
+                    tracing::warn!("Model listesi Rust filtresi tarafından reddedildi: {diag}");
+                    state.borrow().emit(BridgeEvent::ModelsSyncFailed {
+                        reason: diag,
+                        active_model: is_valid_model_label(&active_model).then_some(active_model),
+                    });
+                    return;
+                }
+                let clean_active = if is_valid_model_label(&active_model) {
+                    active_model
+                } else {
+                    models
+                        .iter()
+                        .find(|m| m.selected)
+                        .or_else(|| models.first())
+                        .map(|m| m.short_name.clone())
+                        .unwrap_or_default()
+                };
+                let parsed_thinking = thinking_level
+                    .as_deref()
+                    .and_then(ThinkingLevel::from_detected_text);
+                state.borrow().emit(BridgeEvent::ModelsSynced {
+                    active_model: clean_active,
+                    models,
+                    thinking_level: parsed_thinking,
+                    thinking_available,
+                });
+            }
+            IncomingWebMessage::ModelsSyncFailed {
+                reason,
+                diagnostic,
+                active_model,
+            } => {
+                if let Some(diag) = diagnostic {
+                    let safe_diag = scrub(&diag);
+                    tracing::warn!("Model seçici DOM teşhis özeti: {safe_diag}");
+                    #[cfg(debug_assertions)]
+                    eprintln!("[gemini-desktop] Model seçici DOM teşhis: {safe_diag}");
+                }
+                state.borrow().emit(BridgeEvent::ModelsSyncFailed {
+                    reason: scrub(&reason),
+                    active_model: active_model.filter(|s| is_valid_model_label(s)),
+                });
+            }
+            IncomingWebMessage::ModelSelectionResult {
+                request_id,
+                requested_model,
+                actual_model,
+                succeeded,
+                items,
+                thinking_level,
+                thinking_available,
+                reason,
             } => {
                 let raw_models: Vec<LiveModelOption> = items
                     .into_iter()
@@ -2947,23 +4651,50 @@ mod win_impl {
                     })
                     .collect();
                 let models = sanitize_live_models(raw_models);
-                // Kirli bir bağlam menüsü geldiyse (Paylaş/Sabitle/Sil vb.) tamamen reddet
-                if models.is_empty() {
-                    return;
-                }
-                let clean_active = if is_valid_model_label(&active_model) {
-                    active_model
+                let clean_actual = if is_valid_model_label(&actual_model) {
+                    actual_model
                 } else {
                     models
                         .iter()
                         .find(|m| m.selected)
-                        .or_else(|| models.first())
                         .map(|m| m.short_name.clone())
                         .unwrap_or_default()
                 };
-                state.borrow().emit(BridgeEvent::ModelsSynced {
-                    active_model: clean_active,
+                let verified_ok = succeeded
+                    && super::does_verified_model_match(&requested_model, &clean_actual, &models);
+                let parsed_thinking = thinking_level
+                    .as_deref()
+                    .and_then(ThinkingLevel::from_detected_text);
+                state.borrow().emit(BridgeEvent::ModelSelectionVerified {
+                    request_id,
+                    requested_model,
+                    actual_model: clean_actual,
+                    succeeded: verified_ok,
                     models,
+                    thinking_level: parsed_thinking,
+                    thinking_available,
+                    reason: reason.map(|r| scrub(&r)),
+                });
+            }
+            IncomingWebMessage::ThinkingLevelResult {
+                request_id,
+                requested_level,
+                actual_level,
+                succeeded,
+                reason,
+            } => {
+                let req_lvl = ThinkingLevel::from_detected_text(&requested_level)
+                    .unwrap_or(ThinkingLevel::Medium);
+                let act_lvl = actual_level
+                    .as_deref()
+                    .and_then(ThinkingLevel::from_detected_text);
+                let verified_ok = succeeded && act_lvl == Some(req_lvl);
+                state.borrow().emit(BridgeEvent::ThinkingLevelVerified {
+                    request_id,
+                    requested_level: req_lvl,
+                    actual_level: act_lvl,
+                    succeeded: verified_ok,
+                    reason: reason.map(|r| scrub(&r)),
                 });
             }
             IncomingWebMessage::MediaOk {
@@ -3065,5 +4796,118 @@ mod tests {
         assert!(!is_allowed_webview_navigation_url(
             "data:text/html,<script>alert(1)</script>"
         ));
+    }
+
+    #[test]
+    fn verified_model_match_rejects_mismatched_readback_and_accepts_confirmed() {
+        let models = vec![
+            LiveModelOption {
+                id: "helium".into(),
+                short_name: "Helium".into(),
+                title: "Günlük işlerde yardım".into(),
+                subtitle: "Helium".into(),
+                selected: false,
+                locked: false,
+            },
+            LiveModelOption {
+                id: "neon".into(),
+                short_name: "Neon".into(),
+                title: "Daha ayrıntılı analiz".into(),
+                subtitle: "Neon".into(),
+                selected: true,
+                locked: false,
+            },
+        ];
+
+        assert!(does_verified_model_match("Neon", "Neon", &models));
+        assert!(does_verified_model_match("Daha ayrıntılı analiz", "Neon", &models));
+        assert!(
+            !does_verified_model_match("Helium", "Neon", &models),
+            "DOM hâlâ Neon bildiriyorsa Helium seçimi doğrulanmış sayılmamalı"
+        );
+        assert!(
+            !does_verified_model_match("Carbon", "", &models),
+            "Boş readback asla başarılı sayılmamalı"
+        );
+        assert_eq!(
+            ThinkingLevel::from_detected_text("Yüksek"),
+            Some(ThinkingLevel::High)
+        );
+        assert_eq!(
+            ThinkingLevel::from_detected_text("Средний"),
+            Some(ThinkingLevel::Medium)
+        );
+        assert_eq!(
+            ThinkingLevel::from_detected_text("Low"),
+            Some(ThinkingLevel::Low)
+        );
+    }
+
+    #[test]
+    fn bridge_script_includes_base_ui_model_selectors_shadow_dom_and_diagnostics() {
+        assert!(GEMINI_BRIDGE_JS.contains("bard-mode-menu-button"));
+        assert!(GEMINI_BRIDGE_JS.contains("Control+Shift+M"));
+        assert!(GEMINI_BRIDGE_JS.contains("aria-controls"));
+        assert!(GEMINI_BRIDGE_JS.contains("queryAllDeep"));
+        assert!(GEMINI_BRIDGE_JS.contains("contentDocument"));
+        assert!(GEMINI_BRIDGE_JS.contains("isInsideSidebarNav"));
+        assert!(GEMINI_BRIDGE_JS.contains("collectPageDiagTokens"));
+        assert!(GEMINI_BRIDGE_JS.contains("url="));
+        assert!(GEMINI_BRIDGE_JS.contains("btns="));
+        assert!(GEMINI_BRIDGE_JS.contains("inputs="));
+        assert!(GEMINI_BRIDGE_JS.contains("iframes="));
+        assert!(GEMINI_BRIDGE_JS.contains("collectComposerDiagnosticSummary"));
+        assert!(GEMINI_BRIDGE_JS.contains("findSidebarScrollContainers"));
+        assert!(GEMINI_BRIDGE_JS.contains("openModelMenuSafely"));
+        assert!(GEMINI_BRIDGE_JS.contains("clickSingleElement"));
+        assert!(
+            !GEMINI_BRIDGE_JS.contains("closestAcrossShadow(el, 'side-navigation-v2, bard-sidenav"),
+            "bard-sidenav/side-navigation-v2 tüm sohbeti sarabildiği için ana öğeleri asla dışlamamalı"
+        );
+        assert!(
+            !GEMINI_BRIDGE_JS.contains("requestAnimationFrame"),
+            "Gizli/ekran dışı WebView2'de donmaması için JS köprüsü requestAnimationFrame kullanmamalı"
+        );
+        assert!(
+            !GEMINI_BRIDGE_JS.contains("dispatchPointerClick"),
+            "Base UI çifte tıklama (aç-kapa) tuzağına yol açan dispatchPointerClick kaldırılmış olmalı"
+        );
+    }
+
+    #[test]
+    fn gemini_app_route_and_safe_host_path_strip_sensitive_parts() {
+        assert!(is_gemini_app_route("https://gemini.google.com/app"));
+        assert!(is_gemini_app_route(
+            "https://gemini.google.com/app/abcdef123456?hl=tr#top"
+        ));
+        assert!(is_gemini_app_route("https://gemini.google.com/u/0/app"));
+        assert!(is_gemini_app_route(
+            "https://gemini.google.com/u/2/app/xyz987654"
+        ));
+
+        assert!(!is_gemini_app_route("https://gemini.google.com/"));
+        assert!(!is_gemini_app_route("https://gemini.google.com/faq"));
+        assert!(!is_gemini_app_route("about:blank"));
+        assert!(!is_gemini_app_route("https://accounts.google.com/ServiceLogin"));
+
+        assert!(is_auth_or_consent_uri(
+            "https://accounts.google.com/v3/signin/identifier"
+        ));
+        assert!(is_auth_or_consent_uri(
+            "https://consent.google.com.tr/m?continue=https://gemini.google.com/app"
+        ));
+        assert!(is_allowed_webview_navigation_url(
+            "https://consent.google.com.tr/save"
+        ));
+        assert!(is_allowed_webview_navigation_url(
+            "https://www.google.com.tr/accounts/SetOSID"
+        ));
+
+        assert_eq!(
+            safe_host_and_path("https://gemini.google.com/app?token=SECRET123#frag"),
+            "gemini.google.com/app"
+        );
+        assert_eq!(safe_host_and_path("about:blank"), "about:blank");
+        assert_eq!(safe_host_and_path(""), "none");
     }
 }

@@ -101,6 +101,8 @@ pub enum TextKey {
     EmptySearch,
     EmptyAuthRequired,
     EmptyLoadingHistory,
+    LoadingOlderChats,
+    NoMoreOlderChats,
     ProfileFallback,
     ProfileLoading,
     SignIn,
@@ -130,6 +132,9 @@ pub enum TextKey {
     UploadFileOrPhoto,
     PastePhotoFromClipboard,
     LiveModelsSyncing,
+    ModelsSyncFailedTitle,
+    ModelsSwitching,
+    ThinkingLevelUnavailable,
     ClickToRefresh,
     ThinkingLevel,
     ThinkingLowTitle,
@@ -315,6 +320,8 @@ pub const ALL_KEYS: &[TextKey] = &[
     TextKey::EmptySearch,
     TextKey::EmptyAuthRequired,
     TextKey::EmptyLoadingHistory,
+    TextKey::LoadingOlderChats,
+    TextKey::NoMoreOlderChats,
     TextKey::ProfileFallback,
     TextKey::ProfileLoading,
     TextKey::SignIn,
@@ -340,6 +347,9 @@ pub const ALL_KEYS: &[TextKey] = &[
     TextKey::UploadFileOrPhoto,
     TextKey::PastePhotoFromClipboard,
     TextKey::LiveModelsSyncing,
+    TextKey::ModelsSyncFailedTitle,
+    TextKey::ModelsSwitching,
+    TextKey::ThinkingLevelUnavailable,
     TextKey::ClickToRefresh,
     TextKey::ThinkingLevel,
     TextKey::ThinkingLowTitle,
@@ -580,6 +590,16 @@ pub const fn t(lang: Lang, key: TextKey) -> &'static str {
             Lang::En => "Loading chat history…",
             Lang::Ru => "Загрузка истории чатов…",
         },
+        TextKey::LoadingOlderChats => match lang {
+            Lang::Tr => "Daha eski sohbetler yükleniyor…",
+            Lang::En => "Loading older chats…",
+            Lang::Ru => "Загрузка старых чатов…",
+        },
+        TextKey::NoMoreOlderChats => match lang {
+            Lang::Tr => "Tüm sohbetler yüklendi",
+            Lang::En => "All chats loaded",
+            Lang::Ru => "Все чаты загружены",
+        },
         TextKey::ProfileFallback => match lang {
             Lang::Tr => "Profil",
             Lang::En => "Profile",
@@ -708,6 +728,21 @@ pub const fn t(lang: Lang, key: TextKey) -> &'static str {
             Lang::Tr => "Canlı modeller senkronize ediliyor…",
             Lang::En => "Syncing live models…",
             Lang::Ru => "Синхронизация моделей…",
+        },
+        TextKey::ModelsSyncFailedTitle => match lang {
+            Lang::Tr => "Canlı modeller okunamadı",
+            Lang::En => "Could not load live models",
+            Lang::Ru => "Не удалось загрузить модели",
+        },
+        TextKey::ModelsSwitching => match lang {
+            Lang::Tr => "Değiştiriliyor…",
+            Lang::En => "Switching…",
+            Lang::Ru => "Переключение…",
+        },
+        TextKey::ThinkingLevelUnavailable => match lang {
+            Lang::Tr => "Bu model için kullanılamıyor",
+            Lang::En => "Unavailable for this model",
+            Lang::Ru => "Недоступно для этой модели",
         },
         TextKey::ClickToRefresh => match lang {
             Lang::Tr => "Yenilemek için tıklayın",
@@ -1656,9 +1691,62 @@ pub fn fmt_model_selected(lang: Lang, model: &str) -> String {
 
 pub fn fmt_thinking_level_selected(lang: Lang, level: &str) -> String {
     match lang {
-        Lang::Tr => format!("Düşünme düzeyi: {level}"),
-        Lang::En => format!("Thinking level: {level}"),
-        Lang::Ru => format!("Уровень размышления: {level}"),
+        Lang::Tr => format!("Düşünme düzeyi doğrulandı: {level}"),
+        Lang::En => format!("Thinking level verified: {level}"),
+        Lang::Ru => format!("Уровень размышления подтверждён: {level}"),
+    }
+}
+
+pub fn fmt_model_switch_failed(lang: Lang, requested: &str, actual: &str) -> String {
+    if actual.trim().is_empty() {
+        match lang {
+            Lang::Tr => format!("Model '{requested}' seçilemedi. Lütfen tekrar deneyin."),
+            Lang::En => format!("Could not switch to '{requested}'. Please try again."),
+            Lang::Ru => format!("Не удалось переключиться на «{requested}». Попробуйте снова."),
+        }
+    } else {
+        match lang {
+            Lang::Tr => format!(
+                "Model '{requested}' seçilemedi — aktif model hâlâ '{actual}'."
+            ),
+            Lang::En => format!(
+                "Could not switch to '{requested}' — active model is still '{actual}'."
+            ),
+            Lang::Ru => format!(
+                "Не удалось выбрать «{requested}» — активная модель по-прежнему «{actual}»."
+            ),
+        }
+    }
+}
+
+pub fn fmt_thinking_switch_failed(
+    lang: Lang,
+    requested: &str,
+    actual: Option<&str>,
+) -> String {
+    match actual {
+        Some(real) => match lang {
+            Lang::Tr => format!(
+                "Düşünme düzeyi '{requested}' uygulanamadı — gerçek düzey: '{real}'."
+            ),
+            Lang::En => format!(
+                "Could not apply thinking level '{requested}' — active level is '{real}'."
+            ),
+            Lang::Ru => format!(
+                "Не удалось применить уровень «{requested}» — текущий уровень: «{real}»."
+            ),
+        },
+        None => match lang {
+            Lang::Tr => format!(
+                "Düşünme düzeyi '{requested}' bu modelde uygulanamadı. Tekrar deneyebilirsiniz."
+            ),
+            Lang::En => format!(
+                "Thinking level '{requested}' could not be applied for this model."
+            ),
+            Lang::Ru => format!(
+                "Уровень размышления «{requested}» недоступен для текущей модели."
+            ),
+        },
     }
 }
 

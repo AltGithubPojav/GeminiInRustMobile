@@ -331,6 +331,16 @@ pub struct ChatState {
     pub next_turn_id: u64,
     /// Yanıt hızlıca bitse bile geç gelen başlık (ör. "Samimi Karşılama") eşlemesi için son tur kaydı.
     pub recent_turn_conv: Option<(u64, String)>,
+    /// Sol menüde sonsuz kaydırma (lazy loading) ile daha eski sohbetlerin çekilme durumu.
+    pub loading_more_conversations: bool,
+    /// WebView2 kenar çubuğunda daha eski sohbet kalıp kalmadığı (`false` olunca ek istek atılmaz).
+    pub has_more_conversations: bool,
+    /// Monotonik artan sayfalama istek kimliği.
+    pub load_more_request_id: u64,
+    /// Aktif sayfalama isteğinin başlama anı (zaman aşımı koruması).
+    pub load_more_started_at: Option<Instant>,
+    /// İstek sıklığını sınırlayan son tamamlama anı.
+    pub last_load_more_finished_at: Option<Instant>,
 }
 
 impl Default for ChatState {
@@ -356,6 +366,11 @@ impl ChatState {
             active_load: None,
             next_turn_id: 0,
             recent_turn_conv: None,
+            loading_more_conversations: false,
+            has_more_conversations: true,
+            load_more_request_id: 0,
+            load_more_started_at: None,
+            last_load_more_finished_at: None,
         }
     }
 
@@ -721,9 +736,68 @@ impl ChatState {
         true
     }
 
+    /// Sol menü en aşağıya yaklaştığında eski sohbetler için tekil bir sayfalama isteği başlatır.
+    /// Daha eski sohbet kalmadıysa (`has_more_conversations == false`), halihazırda yükleniyorsa
+    /// veya 600 ms bekleme süresi dolmadıysa `None` döndürerek gereksiz istekleri engeller.
+    pub fn begin_load_more_conversations(&mut self) -> Option<u64> {
+        if self.loading_more_conversations || !self.has_more_conversations {
+            return None;
+        }
+        if let Some(last_done) = self.last_load_more_finished_at {
+            if last_done.elapsed().as_millis() < 600 {
+                return None;
+            }
+        }
+        self.load_more_request_id = self.load_more_request_id.wrapping_add(1);
+        self.loading_more_conversations = true;
+        self.load_more_started_at = Some(Instant::now());
+        Some(self.load_more_request_id)
+    }
+
+    /// Sonsuz kaydırma (lazy load) sayfası döndüğünde sohbetleri tekilleştirerek ekler
+    /// ve daha eski sohbet kalıp kalmadığını günceller.
+    pub fn accept_more_conversations_page(
+        &mut self,
+        request_id: u64,
+        items: Vec<RemoteConversationItem>,
+        added_hint: usize,
+        has_more: bool,
+    ) -> bool {
+        if request_id != 0 && request_id != self.load_more_request_id {
+            return false;
+        }
+        self.loading_more_conversations = false;
+        self.load_more_started_at = None;
+        self.last_load_more_finished_at = Some(Instant::now());
+
+        let newly_merged = self.merge_remote_conversations(items);
+        self.has_more_conversations = has_more && (newly_merged > 0 || added_hint > 0);
+        newly_merged > 0
+    }
+
+    /// Sayfalama isteği zaman aşımına uğrarsa alttaki yükleniyor göstergesini temizce kapatır.
+    pub fn check_load_more_timeout(&mut self, timeout_secs: f32) {
+        if let Some(started) = self.load_more_started_at {
+            if started.elapsed().as_secs_f32() >= timeout_secs {
+                self.loading_more_conversations = false;
+                self.load_more_started_at = None;
+                self.last_load_more_finished_at = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Oturum yenilendiğinde veya çıkış yapıldığında sayfalama durumunu sıfırlar.
+    pub fn reset_pagination_state(&mut self) {
+        self.loading_more_conversations = false;
+        self.has_more_conversations = true;
+        self.load_more_started_at = None;
+        self.last_load_more_finished_at = None;
+    }
+
     /// Gerçek Google Gemini sohbet listesini (başlık, ID ve sabitlenme durumuyla) sol menüye birleştirir.
     /// Hesap/profil/sistem öğelerini ("Google Hesabı: ...", `@`, geçersiz `remote_id`) kesin olarak reddeder.
-    pub fn merge_remote_conversations(&mut self, remote_list: Vec<RemoteConversationItem>) {
+    /// Dönüş: Mevcut listeye yeni eklenen benzersiz sohbet sayısı.
+    pub fn merge_remote_conversations(&mut self, remote_list: Vec<RemoteConversationItem>) -> usize {
         // Daha önceden bellekte birikmiş olası bozuk sistem/hesap kayıtlarını da temizle
         self.conversations.retain(|c| {
             let valid_id = c
@@ -737,8 +811,9 @@ impl ChatState {
             valid_id && !bad_title
         });
 
+        let mut added_count = 0usize;
         let base_time = Utc::now();
-        for (idx, item) in remote_list.into_iter().take(100).enumerate() {
+        for (idx, item) in remote_list.into_iter().take(500).enumerate() {
             if !is_valid_remote_conversation_id(&item.remote_id) {
                 continue;
             }
@@ -757,9 +832,8 @@ impl ChatState {
                     existing.summary.title = title_trimmed.to_owned();
                 }
                 existing.summary.pinned = item.pinned;
-                if existing.messages.is_empty() {
-                    existing.summary.updated_at = ordered_ts;
-                }
+                // Sıralamayı Gemini'deki gerçek sırayla tutarlı koru (eski yüklenen sohbetler öne atlamasın)
+                existing.summary.updated_at = ordered_ts;
             } else {
                 let clean_title = if title_trimmed.is_empty() {
                     "Gemini sohbeti".to_owned()
@@ -769,6 +843,7 @@ impl ChatState {
                 let mut conv = Conversation::from_remote(item.remote_id, clean_title, item.pinned);
                 conv.summary.updated_at = ordered_ts;
                 self.conversations.push(conv);
+                added_count += 1;
             }
         }
         if self.conversations.is_empty() {
@@ -783,6 +858,7 @@ impl ChatState {
             self.active_conversation_id = self.conversations[0].summary.id.clone();
         }
         self.sort_conversations();
+        added_count
     }
 
     /// Geçmiş bir sohbet yüklendiğinde `request_id` ve `remote_id` değerlerinin şu anki
@@ -1694,5 +1770,61 @@ mod tests {
         reloaded.save_local_history(&enc_path, &legacy_path, false);
         assert!(!enc_path.exists());
         assert!(!legacy_path.exists());
+    }
+
+    #[test]
+    fn infinite_scroll_pagination_deduplicates_20_plus_chats_and_stops_when_exhausted() {
+        let mut chat = ChatState::new();
+
+        // İlk yüklemede 22 sohbet geldiğini simüle et
+        let initial: Vec<RemoteConversationItem> = (1..=22)
+            .map(|i| RemoteConversationItem {
+                remote_id: format!("conv_id_{i:06}"),
+                title: format!("Sohbet {i}"),
+                pinned: i <= 2,
+            })
+            .collect();
+        let added1 = chat.merge_remote_conversations(initial.clone());
+        assert_eq!(added1, 22);
+
+        // Sonsuz kaydırma ilk sayfa isteği
+        let req1 = chat
+            .begin_load_more_conversations()
+            .expect("İlk sayfalama isteği başlamalı");
+        assert!(chat.loading_more_conversations);
+        // Yükleme sürerken ikinci istek atılmamalı
+        assert!(chat.begin_load_more_conversations().is_none());
+
+        // İlk 22 sohbet + 12 yeni eski sohbet geldi (toplam 34 benzersiz)
+        let mut page2 = initial;
+        for i in 23..=34 {
+            page2.push(RemoteConversationItem {
+                remote_id: format!("conv_id_{i:06}"),
+                title: format!("Eski Sohbet {i}"),
+                pinned: false,
+            });
+        }
+        let changed = chat.accept_more_conversations_page(req1, page2.clone(), 12, true);
+        assert!(changed);
+        assert!(!chat.loading_more_conversations);
+        assert!(chat.has_more_conversations);
+        let remote_count = chat
+            .conversations
+            .iter()
+            .filter(|c| c.summary.remote_id.is_some())
+            .count();
+        assert_eq!(remote_count, 34, "Tekilleştirme sonrası tam 34 sohbet olmalı");
+
+        // Daha eski sohbet kalmadığında (has_more = false, added = 0) ek istek durmalı
+        chat.last_load_more_finished_at = None;
+        let req2 = chat.begin_load_more_conversations().unwrap();
+        let changed2 = chat.accept_more_conversations_page(req2, page2, 0, false);
+        assert!(!changed2);
+        assert!(!chat.has_more_conversations);
+        chat.last_load_more_finished_at = None;
+        assert!(
+            chat.begin_load_more_conversations().is_none(),
+            "has_more = false iken tekrar tekrar istek atılmamalı"
+        );
     }
 }

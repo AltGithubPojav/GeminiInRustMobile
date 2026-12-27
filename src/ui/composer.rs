@@ -36,6 +36,15 @@ pub enum ComposerAction {
     RefreshLiveModels,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModelsUiStatus<'a> {
+    pub syncing: bool,
+    pub sync_error: Option<&'a str>,
+    pub switching_model: Option<&'a str>,
+    pub switching_thinking: bool,
+    pub thinking_available: bool,
+}
+
 #[derive(Default)]
 pub struct ComposerUiState {
     pub plus_menu_open: bool,
@@ -62,6 +71,7 @@ pub fn render_composer(
     registry: &AttachmentRegistry,
     ui_state: &mut ComposerUiState,
     active_model_label: &str,
+    models_status: ModelsUiStatus<'_>,
     max_column_width: f32,
     is_generating: bool,
     send_on_enter: bool,
@@ -325,13 +335,17 @@ pub fn render_composer(
                             ui.add_space(4.0);
 
                             // Canlı Gemini model seçici butonu (ör. "Neon ∨", "Pro ∨", "Flash ∨")
-                            let shown_label = if active_model_label.trim().is_empty() {
+                            let is_switching =
+                                models_status.switching_model.is_some() || models_status.switching_thinking;
+                            let shown_label = if is_switching {
+                                t(lang, TextKey::ModelsSwitching)
+                            } else if active_model_label.trim().is_empty() {
                                 t(lang, TextKey::ModelFallbackLabel)
                             } else {
                                 active_model_label.trim()
                             };
                             let pill_w =
-                                (shown_label.chars().count() as f32 * 8.2 + 34.0).clamp(68.0, 180.0);
+                                (shown_label.chars().count() as f32 * 8.2 + 34.0).clamp(68.0, 190.0);
                             let (m_rect, m_resp) =
                                 ui.allocate_exact_size(Vec2::new(pill_w, 34.0), Sense::click());
                             let m_bg = if ui_state.model_menu_open || m_resp.hovered() {
@@ -348,7 +362,11 @@ pub fn render_composer(
                                 Align2::LEFT_CENTER,
                                 truncate_name(shown_label, 18),
                                 typo.font_id_medium(TextRole::BodyMedium),
-                                colors.on_surface,
+                                if is_switching {
+                                    colors.primary
+                                } else {
+                                    colors.on_surface
+                                },
                             );
                             paint_icon(
                                 ui.painter(),
@@ -410,6 +428,7 @@ pub fn render_composer_popovers(
     live_models: &[LiveModelOption],
     active_model_name: &str,
     thinking_level: ThinkingLevel,
+    models_status: ModelsUiStatus<'_>,
     lang: Lang,
     colors: &Md3Colors,
     typo: Md3Typography,
@@ -489,8 +508,13 @@ pub fn render_composer_popovers(
     // 2. Canlı Dinamik Model Seçici & Düşünme Düzeyi Menüsü
     if ui_state.model_menu_open {
         let row_count = live_models.len().clamp(1, 7) as f32;
-        let menu_w = 286.0;
-        let menu_h = row_count * 54.0 + 78.0;
+        let has_sync_err = live_models.is_empty() && models_status.sync_error.is_some();
+        let menu_w = if has_sync_err { 356.0 } else { 286.0 };
+        let menu_h = if has_sync_err {
+            190.0
+        } else {
+            row_count * 54.0 + 78.0
+        };
         let anchor = ui_state
             .model_anchor
             .unwrap_or(pos2(screen.center().x + 260.0, screen.bottom() - 80.0));
@@ -518,33 +542,116 @@ pub fn render_composer_popovers(
                         ui.set_width(menu_w - 16.0);
 
                         if live_models.is_empty() {
-                            let (r, resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 50.0),
-                                Sense::click(),
-                            );
-                            if resp.hovered() {
-                                ui.painter().rect_filled(
-                                    r,
-                                    CornerRadius::same(12),
-                                    colors.surface_container_high,
+                            if let Some(err_reason) = models_status.sync_error {
+                                let title_txt = t(lang, TextKey::ModelsSyncFailedTitle);
+                                let card_id = ui.make_persistent_id("models_sync_err_card");
+                                let hovered = ui.memory(|m| {
+                                    m.data.get_temp::<bool>(card_id).unwrap_or(false)
+                                });
+                                let card_resp = Frame::new()
+                                    .fill(if hovered {
+                                        colors.surface_container_high
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    })
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width((menu_w - 40.0).max(180.0));
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(title_txt)
+                                                    .font(typo.font_id_medium(TextRole::BodyMedium))
+                                                    .color(colors.error),
+                                            )
+                                            .selectable(false)
+                                            .wrap(),
+                                        );
+                                        let trimmed_err = err_reason.trim();
+                                        if !trimmed_err.is_empty()
+                                            && !trimmed_err.eq_ignore_ascii_case(title_txt)
+                                        {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(truncate_name(
+                                                        trimmed_err,
+                                                        240,
+                                                    ))
+                                                    .font(typo.font_id(TextRole::LabelSmall))
+                                                    .color(colors.on_surface_muted),
+                                                )
+                                                .selectable(false)
+                                                .wrap(),
+                                            );
+                                        }
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(t(
+                                                    lang,
+                                                    TextKey::ClickToRefresh,
+                                                ))
+                                                .font(typo.font_id_medium(TextRole::LabelSmall))
+                                                .color(colors.primary),
+                                            )
+                                            .selectable(false),
+                                        );
+                                    });
+                                let interact = ui
+                                    .interact(
+                                        card_resp.response.rect,
+                                        card_id,
+                                        Sense::click(),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                ui.memory_mut(|m| {
+                                    m.data.insert_temp(card_id, interact.hovered());
+                                });
+                                if interact.clicked() {
+                                    actions.push(ComposerAction::RefreshLiveModels);
+                                }
+                            } else {
+                                let (r, resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 54.0),
+                                    Sense::click(),
                                 );
-                            }
-                            ui.painter().text(
-                                pos2(r.left() + 16.0, r.center().y - 8.0),
-                                Align2::LEFT_CENTER,
-                                t(lang, TextKey::LiveModelsSyncing),
-                                typo.font_id(TextRole::BodyMedium),
-                                colors.on_surface_variant,
-                            );
-                            ui.painter().text(
-                                pos2(r.left() + 16.0, r.center().y + 10.0),
-                                Align2::LEFT_CENTER,
-                                t(lang, TextKey::ClickToRefresh),
-                                typo.font_id(TextRole::LabelSmall),
-                                colors.primary,
-                            );
-                            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                actions.push(ComposerAction::RefreshLiveModels);
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(12),
+                                        colors.surface_container_high,
+                                    );
+                                }
+                                if models_status.syncing {
+                                    let sp_rect = Rect::from_center_size(
+                                        pos2(r.left() + 20.0, r.center().y),
+                                        Vec2::splat(16.0),
+                                    );
+                                    ui.put(sp_rect, egui::Spinner::new().color(colors.primary));
+                                }
+                                let text_x = if models_status.syncing {
+                                    r.left() + 36.0
+                                } else {
+                                    r.left() + 16.0
+                                };
+                                ui.painter().text(
+                                    pos2(text_x, r.center().y - 9.0),
+                                    Align2::LEFT_CENTER,
+                                    t(lang, TextKey::LiveModelsSyncing),
+                                    typo.font_id(TextRole::BodyMedium),
+                                    colors.on_surface_variant,
+                                );
+                                ui.painter().text(
+                                    pos2(text_x, r.center().y + 10.0),
+                                    Align2::LEFT_CENTER,
+                                    t(lang, TextKey::ClickToRefresh),
+                                    typo.font_id(TextRole::LabelSmall),
+                                    colors.primary,
+                                );
+                                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    actions.push(ComposerAction::RefreshLiveModels);
+                                }
                             }
                         } else {
                             for model in live_models {
@@ -553,15 +660,25 @@ pub fn render_composer_popovers(
                                         && model
                                             .short_name
                                             .eq_ignore_ascii_case(active_model_name));
+                                let is_pending_this = models_status
+                                    .switching_model
+                                    .map(|m| m.eq_ignore_ascii_case(&model.short_name))
+                                    .unwrap_or(false);
+                                let sub_display = if is_pending_this {
+                                    t(lang, TextKey::ModelsSwitching)
+                                } else {
+                                    model.subtitle.as_str()
+                                };
                                 if two_line_choice_row(
                                     ui,
                                     &model.title,
-                                    &model.subtitle,
+                                    sub_display,
                                     is_sel,
                                     model.locked,
                                     colors,
                                     typo,
                                 ) && !model.locked
+                                    && models_status.switching_model.is_none()
                                 {
                                     actions.push(ComposerAction::SelectLiveModel(
                                         model.short_name.clone(),
@@ -581,11 +698,19 @@ pub fn render_composer_popovers(
                             .rect_filled(sep_rect, 0.0, colors.outline_variant);
                         ui.add_space(6.0);
 
+                        let thinking_interactive =
+                            live_models.is_empty() || models_status.thinking_available;
                         let (t_rect, t_resp) = ui.allocate_exact_size(
                             Vec2::new(ui.available_width(), 38.0),
-                            Sense::click(),
+                            if thinking_interactive {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            },
                         );
-                        let t_bg = if ui_state.thinking_submenu_open || t_resp.hovered() {
+                        let t_bg = if thinking_interactive
+                            && (ui_state.thinking_submenu_open || t_resp.hovered())
+                        {
                             colors.surface_container_high
                         } else {
                             Color32::TRANSPARENT
@@ -599,24 +724,41 @@ pub fn render_composer_popovers(
                             Align2::LEFT_CENTER,
                             t(lang, TextKey::ThinkingLevel),
                             typo.font_id_medium(TextRole::BodyMedium),
-                            colors.on_surface,
+                            if thinking_interactive {
+                                colors.on_surface
+                            } else {
+                                colors.on_surface_muted
+                            },
                         );
+                        let right_lbl = if models_status.switching_thinking {
+                            t(lang, TextKey::ModelsSwitching)
+                        } else if !thinking_interactive {
+                            t(lang, TextKey::ThinkingLevelUnavailable)
+                        } else {
+                            thinking_level.title(lang)
+                        };
                         ui.painter().text(
                             pos2(t_rect.right() - 26.0, t_rect.center().y),
                             Align2::RIGHT_CENTER,
-                            thinking_level.title(lang),
+                            truncate_name(right_lbl, 20),
                             typo.font_id(TextRole::LabelSmall),
-                            colors.on_surface_muted,
+                            if models_status.switching_thinking {
+                                colors.primary
+                            } else {
+                                colors.on_surface_muted
+                            },
                         );
-                        paint_icon(
-                            ui.painter(),
-                            pos2(t_rect.right() - 12.0, t_rect.center().y),
-                            12.0,
-                            UiIcon::ChevronRight,
-                            colors.on_surface_muted,
-                        );
-                        if t_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                            ui_state.thinking_submenu_open = !ui_state.thinking_submenu_open;
+                        if thinking_interactive {
+                            paint_icon(
+                                ui.painter(),
+                                pos2(t_rect.right() - 12.0, t_rect.center().y),
+                                12.0,
+                                UiIcon::ChevronRight,
+                                colors.on_surface_muted,
+                            );
+                            if t_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                ui_state.thinking_submenu_open = !ui_state.thinking_submenu_open;
+                            }
                         }
                     });
             });
