@@ -1,4 +1,5 @@
 # ✨ GeminiInRust
+<img width="2688" height="1512" alt="GeminiInRust" src="https://github.com/user-attachments/assets/cdc5d322-b5bd-4a33-ab29-74aa6e942ed7" />
 
 A fast, lightweight, privacy-focused **Google Gemini** desktop client for Windows, built with **Rust** and **WebView2**.
 
