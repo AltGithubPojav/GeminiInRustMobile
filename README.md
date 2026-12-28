@@ -53,7 +53,7 @@ Task Manager comparison running side-by-side under the same workload:
 ## 🛠️ Build from Source
 
 ```bash
-git clone [https://github.com/MICA-IR/GeminiInRust.git](https://github.com/MICA-IR/GeminiInRust.git)
+git clone https://github.com/MICA-IR/GeminiInRust.git
 cd GeminiInRust
 cargo build --release
 ```
