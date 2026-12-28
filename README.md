@@ -21,19 +21,19 @@ Most desktop AI wrappers ship a bloated Electron bundle that eats hundreds of me
 - **Capture Protection:** Uses `WDA_EXCLUDEFROMCAPTURE` to shield your chats from unwanted screen capture.
 - **Hardened WebView2:** Strict TLS 1.2+ HTTPS enforcement, IPC origin validation, and stripped browser telemetry.
 
-## 📊 Memory Footprint (Before & After)
+## 📊 Memory Footprint (Official vs. Unofficial)
 
 Task Manager comparison running side-by-side under the same workload:
 
-**Before — Standard Desktop / Web Wrapper:**
+### 🔴 Official Gemini Desktop Client (`Gemini.exe`)
+*Uses ~650 MB RAM and 5.3% CPU:*
 
-<img width="1071" height="50" alt="image" src="https://github.com/user-attachments/assets/58123e5c-7f30-4ccd-a532-491a62d59a55" />
+<img width="1071" height="50" alt="Official Gemini Client Task Manager" src="https://github.com/user-attachments/assets/58123e5c-7f30-4ccd-a532-491a62d59a55" />
 
+### 🟢 My Unofficial Gemini Client — GeminiInRust (`gemini-desktop.exe`)
+*Uses ~335 MB RAM and 0% CPU (~48% less memory):*
 
-**After — GeminiInRust:**
-
-<img width="1092" height="33" alt="image" src="https://github.com/user-attachments/assets/bf7d3a9d-35a0-4280-be93-3ddefc33d1d3" />
-
+<img width="1092" height="33" alt="GeminiInRust Unofficial Client Task Manager" src="https://github.com/user-attachments/assets/bf7d3a9d-35a0-4280-be93-3ddefc33d1d3" />
 
 ## ⚡ Key Features
 
