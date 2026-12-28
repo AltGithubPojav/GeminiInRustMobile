@@ -6,7 +6,7 @@ A fast, lightweight, privacy-focused **Google Gemini** desktop client for Window
 [![Release](https://img.shields.io/github/v/release/MICA-IR/GeminiInRust?style=flat-square)](https://github.com/MICA-IR/GeminiInRust/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square)](https://github.com/MICA-IR/GeminiInRust/releases)
-
+(Built with assistance from Google Gemini & Antigravity)
 ---
 
 ## 🔒 Why GeminiInRust?
@@ -33,7 +33,7 @@ Most desktop AI wrappers ship a bloated Electron bundle that eats hundreds of me
 3. Extract the archive and run `gemini-desktop.exe`.
 
 > **Requirement:** Windows 10/11 (64-bit) with [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (pre-installed on most modern Windows systems).
-(Built with assistance from Google Gemini & Antigravity)
+
 ## 🛠️ Build from Source
 
 ```bash
