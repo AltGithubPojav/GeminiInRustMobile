@@ -2,9 +2,9 @@
 //! kelime bazlı yumuşak belirme (smooth fade-in / fluid reveal) motoru.
 
 use crate::backend::stream_parser::{parse_inline_spans, InlineSpan, MarkdownBlock};
-use crate::state::chat_state::STREAM_REVEAL_FADE_CHARS;
 use crate::ui::theme::{paint_icon, Md3Colors, Md3Typography, TextRole, UiIcon};
 use crate::utils::i18n::{fmt_image_ref_label, t, Lang, TextKey};
+use crate::utils::perf::StreamFadeBuffer;
 use crate::utils::privacy::is_safe_external_url;
 use egui::text::LayoutJob;
 use egui::{
@@ -49,36 +49,122 @@ impl MarkdownRenderCache {
     }
 }
 
-/// Akıcı yanıt yazımında karakter konumuna göre pürüzsüz smoothstep opaklık hesaplayıcısı.
-struct RevealCursor {
-    offset: f32,
-    head: Option<f32>,
+fn push_inline_rendered_text(out: &mut String, text: &str) {
+    for span in parse_inline_spans(text) {
+        match span {
+            InlineSpan::Text(s)
+            | InlineSpan::Bold(s)
+            | InlineSpan::Italic(s)
+            | InlineSpan::BoldItalic(s)
+            | InlineSpan::Strikethrough(s) => out.push_str(&s),
+            InlineSpan::Code(s) => {
+                out.push(' ');
+                out.push_str(&s);
+                out.push(' ');
+            }
+            InlineSpan::Link { label, .. } => out.push_str(&label),
+        }
+    }
 }
 
-impl RevealCursor {
-    fn new(head: Option<f32>) -> Self {
-        Self { offset: 0.0, head }
+fn push_code_rendered_text(out: &mut String, code: &str) {
+    for (idx, line) in code.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+}
+
+/// Tüm Markdown bloklarının `render_markdown_blocks` içindeki `FadeCursor` ile 1-1 karakter
+/// eşleşen düz metnini üretir. Bloklar, liste öğeleri ve tablo satırları arasına `\n` ekler
+/// (ancak son aktif bloğun sonuna yapay `\n` koymaz ki yarım cümle erken serbest bırakılmasın).
+pub fn blocks_rendered_text(blocks: &[MarkdownBlock]) -> String {
+    let mut out = String::new();
+    for (idx, block) in blocks.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        match block {
+            MarkdownBlock::Heading { text, .. }
+            | MarkdownBlock::Paragraph { text }
+            | MarkdownBlock::Blockquote { text } => {
+                push_inline_rendered_text(&mut out, text);
+            }
+            MarkdownBlock::CodeBlock { code, .. } => {
+                push_code_rendered_text(&mut out, code);
+            }
+            MarkdownBlock::BulletList { items } => {
+                for (item_idx, item) in items.iter().enumerate() {
+                    if item_idx > 0 {
+                        out.push('\n');
+                    }
+                    push_inline_rendered_text(&mut out, item);
+                }
+            }
+            MarkdownBlock::OrderedList { items } => {
+                for (item_idx, (_, item)) in items.iter().enumerate() {
+                    if item_idx > 0 {
+                        out.push('\n');
+                    }
+                    push_inline_rendered_text(&mut out, item);
+                }
+            }
+            MarkdownBlock::Table { headers, rows } => {
+                for h in headers {
+                    out.push_str(h);
+                }
+                for row in rows {
+                    out.push('\n');
+                    for col_i in 0..headers.len() {
+                        if let Some(cell) = row.get(col_i) {
+                            out.push_str(cell);
+                        }
+                    }
+                }
+            }
+            MarkdownBlock::HorizontalRule => {
+                out.push('\n');
+            }
+            MarkdownBlock::ImageRef { alt, .. } => {
+                out.push_str(alt);
+            }
+        }
+    }
+    out
+}
+
+/// Tüm Markdown bloklarının `blocks_rendered_text` ve `FadeCursor` ile birebir örtüşen karakter uzunluğu.
+pub fn blocks_rendered_char_len(blocks: &[MarkdownBlock]) -> usize {
+    blocks_rendered_text(blocks).chars().count()
+}
+
+/// Canlı stream sırasında yalnızca yeni eklenen zaman damgalı aralıklarda opaklık (alpha)
+/// modülasyonu yapan imleç; tamamlanmış mesajlarda `fade = None` ile 0 maliyetli hızlı yol izler.
+struct FadeCursor<'a> {
+    offset: usize,
+    fade: Option<&'a StreamFadeBuffer>,
+    now: Instant,
+}
+
+impl<'a> FadeCursor<'a> {
+    fn new(fade: Option<&'a StreamFadeBuffer>, now: Instant) -> Self {
+        Self {
+            offset: 0,
+            fade: fade.filter(|f| f.is_active()),
+            now,
+        }
     }
 
-    /// Verilen karakter konumundaki opaklığı `[0.0, 1.0]` aralığında cubic ease-out eğrisiyle döndürür.
-    fn alpha_at(&self, char_pos: f32) -> f32 {
-        let Some(head) = self.head else {
-            return 1.0;
-        };
-        let t = ((head - char_pos) / STREAM_REVEAL_FADE_CHARS).clamp(0.0, 1.0);
-        // Cubic ease-out: ~180 ms içinde yumuşak ve net belirme
-        1.0 - (1.0 - t).powi(3)
-    }
-
-    fn is_block_visible(&self) -> bool {
-        match self.head {
-            Some(head) => self.offset <= head + 1.0,
-            None => true,
+    fn alpha_at_current(&self) -> f32 {
+        match self.fade {
+            Some(f) => f.alpha_at(self.offset, self.now),
+            None => 1.0,
         }
     }
 
     fn advance(&mut self, chars: usize) {
-        self.offset += chars as f32;
+        self.offset = self.offset.saturating_add(chars);
     }
 }
 
@@ -90,111 +176,79 @@ fn scale_alpha(color: Color32, factor: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
 }
 
-/// Metni kelime + boşluk parçalarına ayırır (satır kırılma düzenini bozmadan smooth fade-in için).
-fn split_word_tokens(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut in_space = false;
-
-    for (idx, ch) in text.char_indices() {
-        let ws = ch.is_whitespace();
-        if idx > start && ws != in_space {
-            out.push(&text[start..idx]);
-            start = idx;
-        }
-        in_space = ws;
+fn format_with_alpha(base_format: &TextFormat, alpha: f32) -> TextFormat {
+    if alpha >= 0.995 {
+        return base_format.clone();
     }
-    if start < text.len() {
-        out.push(&text[start..]);
+    let mut fmt = base_format.clone();
+    fmt.color = scale_alpha(base_format.color, alpha);
+    if base_format.background != Color32::TRANSPARENT {
+        fmt.background = scale_alpha(base_format.background, alpha);
     }
-    out
+    if base_format.underline.width > 0.0 {
+        fmt.underline.color = scale_alpha(base_format.underline.color, alpha);
+    }
+    if base_format.strikethrough.width > 0.0 {
+        fmt.strikethrough.color = scale_alpha(base_format.strikethrough.color, alpha);
+    }
+    fmt
 }
 
-/// `LayoutJob` içine ipeksi uyarlanabilir akış ekler:
-/// - Zaten açılmış bölüm tek parçada (%100 opak, 0 ek maliyet) eklenir.
-/// - Ön uçtaki son `STREAM_REVEAL_FADE_CHARS` (~32) karakterlik pencerede her karakter
-///   çifti `smoothstep` opaklık eğrisiyle süzülerek belirir.
-/// - Henüz sırası gelmeyen gelecek kelimeler düzen yüksekliğini zıplatmamak için
-///   imleç ulaşana kadar eklenmez; yalnızca sınır kelimesi satır atlama titremesi
-///   yapmaması için görünmez (`alpha = 0`) olarak korunur.
-fn append_revealed_text(
+fn slice_by_char_range(text: &str, start_char: usize, end_char: usize) -> &str {
+    if start_char >= end_char || text.is_empty() {
+        return "";
+    }
+    let mut start_byte = None;
+    let mut end_byte = text.len();
+    for (ci, (bi, _)) in text.char_indices().enumerate() {
+        if ci == start_char {
+            start_byte = Some(bi);
+        }
+        if ci == end_char {
+            end_byte = bi;
+            break;
+        }
+    }
+    match start_byte {
+        Some(sb) if sb <= end_byte => &text[sb..end_byte],
+        _ => "",
+    }
+}
+
+/// `LayoutJob` içine sıfır layout sıçramasıyla zaman damgalı yumuşak fade-in uygular:
+/// - Tüm karakterler her zaman tam metrikleriyle `LayoutJob`'a eklenir (asla daktilo gibi
+///   kelime gizleme veya satır atlama titremesi yapmaz).
+/// - Yerleşmiş ön kısım tek parçada (%100 opak, 0 bölünme) eklenir.
+/// - Yalnızca son ~220 ms içinde gelmiş taze aralıkların renk opaklığı `0.0 -> 1.0` modüle edilir.
+fn append_faded_text(
     job: &mut LayoutJob,
     text: &str,
     base_format: &TextFormat,
-    reveal: &mut RevealCursor,
+    cursor: &mut FadeCursor<'_>,
 ) {
-    let Some(head) = reveal.head else {
-        job.append(text, 0.0, base_format.clone());
-        return;
-    };
-
-    let fade_start = head - STREAM_REVEAL_FADE_CHARS;
-    let total_chars = text.chars().count();
-    let span_start = reveal.offset;
-    let span_end = span_start + total_chars as f32;
-
-    // 1. Hızlı yol: Bu parçanın tamamı zaten %100 görünür bölgede
-    if span_end <= fade_start {
-        job.append(text, 0.0, base_format.clone());
-        reveal.advance(total_chars);
+    let char_len = text.chars().count();
+    if char_len == 0 {
         return;
     }
 
-    // 2. Bu parçanın tamamı henüz sırası gelmemiş bölgede
-    if span_start > head + 0.5 {
-        reveal.advance(total_chars);
+    let Some(fade) = cursor.fade else {
+        job.append(text, 0.0, base_format.clone());
+        cursor.advance(char_len);
         return;
-    }
-
-    let make_fmt = |alpha: f32| {
-        let mut fmt = base_format.clone();
-        fmt.color = scale_alpha(base_format.color, alpha);
-        if base_format.background != Color32::TRANSPARENT {
-            fmt.background = scale_alpha(base_format.background, alpha);
-        }
-        if base_format.underline.width > 0.0 {
-            fmt.underline.color = scale_alpha(base_format.underline.color, alpha);
-        }
-        if base_format.strikethrough.width > 0.0 {
-            fmt.strikethrough.color = scale_alpha(base_format.strikethrough.color, alpha);
-        }
-        fmt
     };
 
-    for token in split_word_tokens(text) {
-        let token_len = token.chars().count();
-        let tok_start = reveal.offset;
-        let tok_end = tok_start + token_len as f32;
-
-        if tok_end <= fade_start {
-            // Tamamen açılmış kelime -> tek parça %100 opak
-            job.append(token, 0.0, base_format.clone());
-        } else if tok_start > head + 0.5 {
-            // Henüz sırası gelmeyen kelimeler -> blok blok yükseklik zıplaması yok
-            reveal.advance(token_len);
-            continue;
-        } else {
-            // Aktif ~32 karakterlik ön uç penceresi: karakter bazlı ipeksi smoothstep geçişi
-            let mut local_idx = 0usize;
-            let mut iter = token.char_indices().peekable();
-            while let Some((b_start, _)) = iter.next() {
-                // 2 karakterlik mikro-gruplar: görsel olarak piksel-pürüzsüz, CPU'da çok hafif
-                let mut group_chars = 1usize;
-                let mut b_end = iter.peek().map(|(i, _)| *i).unwrap_or(token.len());
-                if group_chars < 2 && iter.peek().is_some() {
-                    let _ = iter.next();
-                    group_chars += 1;
-                    b_end = iter.peek().map(|(i, _)| *i).unwrap_or(token.len());
-                }
-
-                let char_pos = tok_start + local_idx as f32 + (group_chars as f32 * 0.5);
-                let alpha = reveal.alpha_at(char_pos);
-                job.append(&token[b_start..b_end], 0.0, make_fmt(alpha));
-                local_idx += group_chars;
+    let runs = fade.slice_alpha_runs(cursor.offset, char_len, cursor.now);
+    if runs.len() == 1 && runs[0].2 >= 0.995 {
+        job.append(text, 0.0, base_format.clone());
+    } else {
+        for (start_c, end_c, alpha) in runs {
+            let slice = slice_by_char_range(text, start_c, end_c);
+            if !slice.is_empty() {
+                job.append(slice, 0.0, format_with_alpha(base_format, alpha));
             }
         }
-        reveal.advance(token_len);
     }
+    cursor.advance(char_len);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -207,18 +261,15 @@ pub fn render_markdown_blocks(
     typo: Md3Typography,
     cache: &MarkdownRenderCache,
     is_streaming: bool,
-    reveal_head: Option<f32>,
+    stream_fade: Option<&StreamFadeBuffer>,
 ) -> Vec<MarkdownAction> {
     let mut actions = Vec::new();
     let max_width = ui.available_width().max(120.0);
-    let mut reveal = RevealCursor::new(reveal_head);
+    let mut cursor = FadeCursor::new(stream_fade, Instant::now());
 
     for (idx, block) in blocks.iter().enumerate() {
-        if !reveal.is_block_visible() {
-            break;
-        }
-
         if idx > 0 {
+            cursor.advance(1);
             ui.add_space(match block {
                 MarkdownBlock::Heading { .. } => 14.0,
                 MarkdownBlock::CodeBlock { .. } | MarkdownBlock::Table { .. } => 12.0,
@@ -243,10 +294,9 @@ pub fn render_markdown_blocks(
                     lang,
                     colors,
                     typo,
-                    &mut reveal,
+                    &mut cursor,
                     &mut actions,
                 );
-                reveal.advance(2);
             }
 
             MarkdownBlock::Paragraph { text } => {
@@ -260,10 +310,9 @@ pub fn render_markdown_blocks(
                     lang,
                     colors,
                     typo,
-                    &mut reveal,
+                    &mut cursor,
                     &mut actions,
                 );
-                reveal.advance(2);
             }
 
             MarkdownBlock::CodeBlock {
@@ -283,18 +332,17 @@ pub fn render_markdown_blocks(
                     colors,
                     typo,
                     cache,
-                    &mut reveal,
+                    &mut cursor,
                     &mut actions,
                 );
-                reveal.advance(4);
             }
 
             MarkdownBlock::BulletList { items } => {
-                for item in items {
-                    if !reveal.is_block_visible() {
-                        break;
+                for (item_idx, item) in items.iter().enumerate() {
+                    if item_idx > 0 {
+                        cursor.advance(1);
                     }
-                    let bullet_alpha = reveal.alpha_at(reveal.offset);
+                    let bullet_alpha = cursor.alpha_at_current();
                     ui.horizontal_top(|ui| {
                         ui.add_space(8.0);
                         ui.label(
@@ -314,22 +362,21 @@ pub fn render_markdown_blocks(
                                 lang,
                                 colors,
                                 typo,
-                                &mut reveal,
+                                &mut cursor,
                                 &mut actions,
                             );
                         });
                     });
-                    reveal.advance(2);
                     ui.add_space(4.0);
                 }
             }
 
             MarkdownBlock::OrderedList { items } => {
-                for (num, item) in items {
-                    if !reveal.is_block_visible() {
-                        break;
+                for (item_idx, (num, item)) in items.iter().enumerate() {
+                    if item_idx > 0 {
+                        cursor.advance(1);
                     }
-                    let num_alpha = reveal.alpha_at(reveal.offset);
+                    let num_alpha = cursor.alpha_at_current();
                     ui.horizontal_top(|ui| {
                         ui.add_space(6.0);
                         ui.label(
@@ -349,18 +396,17 @@ pub fn render_markdown_blocks(
                                 lang,
                                 colors,
                                 typo,
-                                &mut reveal,
+                                &mut cursor,
                                 &mut actions,
                             );
                         });
                     });
-                    reveal.advance(2);
                     ui.add_space(4.0);
                 }
             }
 
             MarkdownBlock::Blockquote { text } => {
-                let bar_alpha = reveal.alpha_at(reveal.offset);
+                let bar_alpha = cursor.alpha_at_current();
                 let frame_resp = Frame::new()
                     .fill(scale_alpha(colors.surface_container, bar_alpha))
                     .stroke(Stroke::NONE)
@@ -383,7 +429,7 @@ pub fn render_markdown_blocks(
                             lang,
                             colors,
                             typo,
-                            &mut reveal,
+                            &mut cursor,
                             &mut actions,
                         );
                     });
@@ -397,16 +443,24 @@ pub fn render_markdown_blocks(
                 );
                 ui.painter()
                     .rect_filled(bar, 2.0, scale_alpha(colors.primary, bar_alpha));
-                reveal.advance(2);
             }
 
             MarkdownBlock::Table { headers, rows } => {
-                render_table(ui, message_id, idx, headers, rows, max_width, colors, typo);
-                reveal.advance(24);
+                render_table(
+                    ui,
+                    message_id,
+                    idx,
+                    headers,
+                    rows,
+                    max_width,
+                    colors,
+                    typo,
+                    &mut cursor,
+                );
             }
 
             MarkdownBlock::HorizontalRule => {
-                let hr_alpha = reveal.alpha_at(reveal.offset);
+                let hr_alpha = cursor.alpha_at_current();
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(max_width, 12.0), Sense::hover());
                 let y = rect.center().y;
@@ -414,17 +468,18 @@ pub fn render_markdown_blocks(
                     [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
                     Stroke::new(1.0, scale_alpha(colors.outline_variant, hr_alpha)),
                 );
-                reveal.advance(3);
+                cursor.advance(1);
             }
 
             MarkdownBlock::ImageRef { alt, url } => {
+                let alpha = cursor.alpha_at_current();
                 if !alt.is_empty() {
                     let safe = is_safe_external_url(url);
                     let resp = ui.add(
                         egui::Label::new(typo.text(
                             TextRole::LabelSmall,
                             fmt_image_ref_label(lang, alt),
-                            colors.on_surface_muted,
+                            scale_alpha(colors.on_surface_muted, alpha),
                         ))
                         .sense(if safe { Sense::click() } else { Sense::hover() }),
                     );
@@ -432,7 +487,7 @@ pub fn render_markdown_blocks(
                         actions.push(MarkdownAction::OpenUrl(url.clone()));
                     }
                 }
-                reveal.advance(4);
+                cursor.advance(alt.chars().count());
             }
         }
     }
@@ -467,7 +522,7 @@ fn render_inline_rich(
     lang: Lang,
     colors: &Md3Colors,
     typo: Md3Typography,
-    reveal: &mut RevealCursor,
+    cursor: &mut FadeCursor<'_>,
     actions: &mut Vec<MarkdownAction>,
 ) {
     let spans = parse_inline_spans(text);
@@ -497,7 +552,7 @@ fn render_inline_rich(
                         line_height: lh,
                         ..Default::default()
                     };
-                    append_revealed_text(&mut job, &s, &fmt, reveal);
+                    append_faded_text(&mut job, &s, &fmt, cursor);
                 }
                 InlineSpan::Bold(s) => {
                     let fmt = TextFormat {
@@ -506,7 +561,7 @@ fn render_inline_rich(
                         line_height: lh,
                         ..Default::default()
                     };
-                    append_revealed_text(&mut job, &s, &fmt, reveal);
+                    append_faded_text(&mut job, &s, &fmt, cursor);
                 }
                 InlineSpan::Italic(s) => {
                     let fmt = TextFormat {
@@ -516,7 +571,7 @@ fn render_inline_rich(
                         line_height: lh,
                         ..Default::default()
                     };
-                    append_revealed_text(&mut job, &s, &fmt, reveal);
+                    append_faded_text(&mut job, &s, &fmt, cursor);
                 }
                 InlineSpan::BoldItalic(s) => {
                     let fmt = TextFormat {
@@ -526,7 +581,7 @@ fn render_inline_rich(
                         line_height: lh,
                         ..Default::default()
                     };
-                    append_revealed_text(&mut job, &s, &fmt, reveal);
+                    append_faded_text(&mut job, &s, &fmt, cursor);
                 }
                 InlineSpan::Strikethrough(s) => {
                     let fmt = TextFormat {
@@ -536,7 +591,7 @@ fn render_inline_rich(
                         line_height: lh,
                         ..Default::default()
                     };
-                    append_revealed_text(&mut job, &s, &fmt, reveal);
+                    append_faded_text(&mut job, &s, &fmt, cursor);
                 }
                 InlineSpan::Code(s) => {
                     let fmt = TextFormat {
@@ -547,7 +602,7 @@ fn render_inline_rich(
                         ..Default::default()
                     };
                     let padded = format!(" {s} ");
-                    append_revealed_text(&mut job, &padded, &fmt, reveal);
+                    append_faded_text(&mut job, &padded, &fmt, cursor);
                 }
                 InlineSpan::Link { label, .. } => {
                     let fmt = TextFormat {
@@ -557,7 +612,7 @@ fn render_inline_rich(
                         line_height: lh,
                         ..Default::default()
                     };
-                    append_revealed_text(&mut job, &label, &fmt, reveal);
+                    append_faded_text(&mut job, &label, &fmt, cursor);
                 }
             }
         }
@@ -569,39 +624,39 @@ fn render_inline_rich(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(2.0, 4.0);
         for span in spans {
-            let alpha = reveal.alpha_at(reveal.offset);
+            let alpha = cursor.alpha_at_current();
             match span {
                 InlineSpan::Text(s) => {
-                    reveal.advance(s.chars().count());
+                    cursor.advance(s.chars().count());
                     ui.label(typo.text(role, s, scale_alpha(base_color, alpha)));
                 }
                 InlineSpan::Bold(s) => {
-                    reveal.advance(s.chars().count());
+                    cursor.advance(s.chars().count());
                     ui.label(typo.text_bold(role, s, scale_alpha(colors.on_surface, alpha)));
                 }
                 InlineSpan::Italic(s) => {
-                    reveal.advance(s.chars().count());
+                    cursor.advance(s.chars().count());
                     ui.label(
                         typo.text(role, s, scale_alpha(colors.on_surface_variant, alpha))
                             .italics(),
                     );
                 }
                 InlineSpan::BoldItalic(s) => {
-                    reveal.advance(s.chars().count());
+                    cursor.advance(s.chars().count());
                     ui.label(
                         typo.text_bold(role, s, scale_alpha(colors.on_surface, alpha))
                             .italics(),
                     );
                 }
                 InlineSpan::Strikethrough(s) => {
-                    reveal.advance(s.chars().count());
+                    cursor.advance(s.chars().count());
                     ui.label(
                         typo.text(role, s, scale_alpha(colors.on_surface_muted, alpha))
                             .strikethrough(),
                     );
                 }
                 InlineSpan::Code(s) => {
-                    reveal.advance(s.chars().count());
+                    cursor.advance(s.chars().count() + 2);
                     ui.label(
                         RichText::new(format!(" {s} "))
                             .font(typo.font_id(TextRole::Code))
@@ -610,7 +665,7 @@ fn render_inline_rich(
                     );
                 }
                 InlineSpan::Link { label, url } => {
-                    reveal.advance(label.chars().count());
+                    cursor.advance(label.chars().count());
                     if is_safe_external_url(&url) {
                         let resp = ui
                             .add(
@@ -652,7 +707,7 @@ fn render_code_block(
     colors: &Md3Colors,
     typo: Md3Typography,
     cache: &MarkdownRenderCache,
-    reveal: &mut RevealCursor,
+    cursor: &mut FadeCursor<'_>,
     actions: &mut Vec<MarkdownAction>,
 ) {
     let lang_label = if language.is_empty() {
@@ -660,7 +715,7 @@ fn render_code_block(
     } else {
         language
     };
-    let block_alpha = reveal.alpha_at(reveal.offset);
+    let block_alpha = cursor.alpha_at_current();
 
     Frame::new()
         .fill(scale_alpha(colors.code_bg, block_alpha))
@@ -751,7 +806,7 @@ fn render_code_block(
                         .id_salt(block_key)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            let job = highlight_code_job(code, language, colors, typo, reveal);
+                            let job = highlight_code_job(code, language, colors, typo, cursor);
                             ui.add(egui::Label::new(job).selectable(true));
                         });
                 });
@@ -763,7 +818,7 @@ fn highlight_code_job(
     language: &str,
     colors: &Md3Colors,
     typo: Md3Typography,
-    reveal: &mut RevealCursor,
+    cursor: &mut FadeCursor<'_>,
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
@@ -791,55 +846,41 @@ fn highlight_code_job(
 
     for (line_idx, line) in code.lines().enumerate() {
         if line_idx > 0 {
-            job.append(
-                "\n",
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: plain_color,
-                    line_height: lh,
-                    ..Default::default()
-                },
-            );
-            reveal.advance(1);
+            let nl_fmt = TextFormat {
+                font_id: font.clone(),
+                color: plain_color,
+                line_height: lh,
+                ..Default::default()
+            };
+            append_faded_text(&mut job, "\n", &nl_fmt, cursor);
         }
 
-        let line_alpha = reveal.alpha_at(reveal.offset + 2.0);
         let trimmed = line.trim_start();
         if trimmed.starts_with("//") || (is_hash_comment && trimmed.starts_with('#')) {
-            job.append(
-                line,
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: scale_alpha(comment_color, line_alpha),
-                    italics: true,
-                    line_height: lh,
-                    ..Default::default()
-                },
-            );
-            reveal.advance(line.chars().count());
+            let fmt = TextFormat {
+                font_id: font.clone(),
+                color: comment_color,
+                italics: true,
+                line_height: lh,
+                ..Default::default()
+            };
+            append_faded_text(&mut job, line, &fmt, cursor);
             continue;
         }
 
         let bytes = line.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
-            let tok_alpha = reveal.alpha_at(reveal.offset);
             if line[i..].starts_with("//") {
                 let seg = &line[i..];
-                job.append(
-                    seg,
-                    0.0,
-                    TextFormat {
-                        font_id: font.clone(),
-                        color: scale_alpha(comment_color, tok_alpha),
-                        italics: true,
-                        line_height: lh,
-                        ..Default::default()
-                    },
-                );
-                reveal.advance(seg.chars().count());
+                let fmt = TextFormat {
+                    font_id: font.clone(),
+                    color: comment_color,
+                    italics: true,
+                    line_height: lh,
+                    ..Default::default()
+                };
+                append_faded_text(&mut job, seg, &fmt, cursor);
                 break;
             }
 
@@ -859,17 +900,13 @@ fn highlight_code_job(
                     i += 1;
                 }
                 let seg = &line[start..i];
-                job.append(
-                    seg,
-                    0.0,
-                    TextFormat {
-                        font_id: font.clone(),
-                        color: scale_alpha(str_color, tok_alpha),
-                        line_height: lh,
-                        ..Default::default()
-                    },
-                );
-                reveal.advance(seg.chars().count());
+                let fmt = TextFormat {
+                    font_id: font.clone(),
+                    color: str_color,
+                    line_height: lh,
+                    ..Default::default()
+                };
+                append_faded_text(&mut job, seg, &fmt, cursor);
                 continue;
             }
 
@@ -884,17 +921,13 @@ fn highlight_code_job(
                 } else {
                     plain_color
                 };
-                job.append(
-                    word,
-                    0.0,
-                    TextFormat {
-                        font_id: font.clone(),
-                        color: scale_alpha(color, tok_alpha),
-                        line_height: lh,
-                        ..Default::default()
-                    },
-                );
-                reveal.advance(word.chars().count());
+                let fmt = TextFormat {
+                    font_id: font.clone(),
+                    color,
+                    line_height: lh,
+                    ..Default::default()
+                };
+                append_faded_text(&mut job, word, &fmt, cursor);
                 continue;
             }
 
@@ -906,33 +939,25 @@ fn highlight_code_job(
                     i += 1;
                 }
                 let seg = &line[start..i];
-                job.append(
-                    seg,
-                    0.0,
-                    TextFormat {
-                        font_id: font.clone(),
-                        color: scale_alpha(num_color, tok_alpha),
-                        line_height: lh,
-                        ..Default::default()
-                    },
-                );
-                reveal.advance(seg.chars().count());
+                let fmt = TextFormat {
+                    font_id: font.clone(),
+                    color: num_color,
+                    line_height: lh,
+                    ..Default::default()
+                };
+                append_faded_text(&mut job, seg, &fmt, cursor);
                 continue;
             }
 
             let ch = line[i..].chars().next().unwrap();
             let next = i + ch.len_utf8();
-            job.append(
-                &line[i..next],
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: scale_alpha(plain_color, tok_alpha),
-                    line_height: lh,
-                    ..Default::default()
-                },
-            );
-            reveal.advance(1);
+            let fmt = TextFormat {
+                font_id: font.clone(),
+                color: plain_color,
+                line_height: lh,
+                ..Default::default()
+            };
+            append_faded_text(&mut job, &line[i..next], &fmt, cursor);
             i = next;
         }
     }
@@ -950,9 +975,11 @@ fn render_table(
     max_width: f32,
     colors: &Md3Colors,
     typo: Md3Typography,
+    cursor: &mut FadeCursor<'_>,
 ) {
+    let table_alpha = cursor.alpha_at_current();
     Frame::new()
-        .fill(colors.surface_container)
+        .fill(scale_alpha(colors.surface_container, table_alpha))
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(12))
@@ -967,19 +994,28 @@ fn render_table(
                         .spacing([20.0, 10.0])
                         .show(ui, |ui| {
                             for h in headers {
+                                let a = cursor.alpha_at_current();
+                                cursor.advance(h.chars().count());
                                 ui.label(
-                                    typo.text(TextRole::BodyMedium, h, colors.on_surface)
-                                        .strong(),
+                                    typo.text(
+                                        TextRole::BodyMedium,
+                                        h,
+                                        scale_alpha(colors.on_surface, a),
+                                    )
+                                    .strong(),
                                 );
                             }
                             ui.end_row();
                             for row in rows {
+                                cursor.advance(1);
                                 for col_i in 0..headers.len() {
                                     let cell = row.get(col_i).map(String::as_str).unwrap_or("");
+                                    let a = cursor.alpha_at_current();
+                                    cursor.advance(cell.chars().count());
                                     ui.label(typo.text(
                                         TextRole::BodyMedium,
                                         cell,
-                                        colors.on_surface_variant,
+                                        scale_alpha(colors.on_surface_variant, a),
                                     ));
                                 }
                                 ui.end_row();
@@ -987,4 +1023,25 @@ fn render_table(
                         });
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::stream_parser::StreamParser;
+
+    #[test]
+    fn markdown_rendered_char_len_tracks_formatted_blocks_and_slices_utf8_cleanly() {
+        let mut p = StreamParser::new();
+        p.reconcile_snapshot("## Başlık\n\nMerhaba **kalın** ve `kod`.\n\n- Öğe 1\n- Öğe 2");
+        let text = blocks_rendered_text(p.blocks());
+        assert_eq!(text, "Başlık\nMerhaba kalın ve  kod .\nÖğe 1\nÖğe 2");
+        let len = blocks_rendered_char_len(p.blocks());
+        // "Başlık"(6) + '\n'(1) + "Merhaba kalın ve  kod ."(23) + '\n'(1) + "Öğe 1"(5) + '\n'(1) + "Öğe 2"(5) = 42
+        assert_eq!(len, 42);
+
+        // Türkçe çok-baytlı UTF-8 karakterlerde panik olmadan doğru dilimleme
+        assert_eq!(slice_by_char_range("Öğrenci Şehir", 0, 7), "Öğrenci");
+        assert_eq!(slice_by_char_range("Öğrenci Şehir", 8, 13), "Şehir");
+    }
 }

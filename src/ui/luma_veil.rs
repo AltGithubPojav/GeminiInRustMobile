@@ -20,9 +20,9 @@ use std::borrow::Cow;
 use std::num::NonZeroU64;
 
 /// Yazma kutusu etrafındaki LumaVeil WGSL quad genişletme payı (px).
-/// Dış sönümleme 14 px içinde kesin olarak 0.0'a indiğinden quad sınırında 10 px
+/// Dış sönümleme 18 px içinde kesin olarak 0.0'a indiğinden quad sınırında 10 px
 /// saf saydam güvenlik payı kalır ve dikdörtgen kenar izi oluşması imkansızdır.
-pub const COMPOSER_HALO_PAD: f32 = 24.0;
+pub const COMPOSER_HALO_PAD: f32 = 28.0;
 
 const SLOT_COUNT: usize = 4;
 
@@ -69,33 +69,46 @@ impl WelcomeGlowController {
         self.was_visible = true;
     }
 
-    /// Animasyonu `dt` saniye ilerletir. Yalnızca `0.0 -> 1.0` açılışı sürerken `true` döner;
-    /// `1.0` olduğunda tamamen durarak 0 FPS idle-sleep'i korur.
+    /// Animasyonu `dt` saniye ilerletir. Açılırken `0.0 -> 1.0` (~1.05 sn),
+    /// sohbete geçildiğinde aniden kesilmek yerine `1.0 -> 0.0` (~0.30 sn) yumuşakça sönümlenir.
+    /// Hedefe ulaştığında `false` dönerek 0 FPS idle-sleep'i kesin korur.
     pub fn step(&mut self, dt: f32, is_visible: bool, reduce_motion: bool) -> bool {
-        if !is_visible {
+        let clamped_dt = dt.clamp(0.0005, 0.05);
+
+        if is_visible {
+            if !self.was_visible {
+                self.was_visible = true;
+            }
+            if reduce_motion {
+                self.progress = 1.0;
+                return false;
+            }
+            if self.progress >= 1.0 {
+                self.progress = 1.0;
+                return false;
+            }
+            // Yaklaşık 1.08 saniyede yavaş, sakin ve akıcı açılış
+            self.progress = (self.progress + clamped_dt * 0.92).min(1.0);
+            self.progress < 1.0
+        } else {
             self.was_visible = false;
-            self.progress = 0.0;
-            return false;
+            if reduce_motion || self.progress <= 0.002 {
+                self.progress = 0.0;
+                return false;
+            }
+            // Yaklaşık 300 ms içinde yumuşak fade-out (sohbete geçerken ani kararma olmaz)
+            self.progress = (self.progress - clamped_dt * 3.35).max(0.0);
+            if self.progress <= 0.002 {
+                self.progress = 0.0;
+                false
+            } else {
+                true
+            }
         }
+    }
 
-        if !self.was_visible {
-            self.was_visible = true;
-            self.progress = 0.0;
-        }
-
-        if reduce_motion {
-            self.progress = 1.0;
-            return false;
-        }
-
-        if self.progress >= 1.0 {
-            self.progress = 1.0;
-            return false;
-        }
-
-        // Yaklaşık 1.15 saniyede yavaş, sakin ve akıcı açılış
-        self.progress = (self.progress + dt.clamp(0.0005, 0.05) * 0.88).min(1.0);
-        self.progress < 1.0
+    pub fn is_visible_or_fading(&self) -> bool {
+        self.progress > 0.002
     }
 
     /// Yumuşak cubic ease-out eğrisi (`[0.0, 1.0]`).
@@ -168,8 +181,9 @@ impl LumaVeilController {
         }
     }
 
-    /// `LumaVeil` her zaman sabit açıktır; yalnızca aktif yanıt üretimi veya yumuşak geçiş
-    /// sırasında yeniden çizim ister, boşta tamamen uyur.
+    /// `LumaVeil` her zaman sabit açıktır; yalnızca aktif yanıt üretimi, hover/yazma veya
+    /// yumuşak geçiş sırasında yeniden çizim ister, boşta kesin olarak 0 FPS uyur.
+    #[cfg(test)]
     pub fn step(
         &mut self,
         dt: f32,
@@ -178,13 +192,43 @@ impl LumaVeilController {
         intensity: f32,
         reduce_motion: bool,
     ) -> bool {
-        let clamped_intensity = intensity.clamp(0.25, 1.25);
-        self.is_flowing = is_generating;
+        self.step_with_activity(
+            dt,
+            is_generating,
+            false,
+            composer_focused_or_hovered,
+            false,
+            intensity,
+            reduce_motion,
+        )
+    }
 
-        self.target_energy = if is_generating {
-            1.05 * clamped_intensity
-        } else if composer_focused_or_hovered {
-            0.42 * clamped_intensity
+    /// Ayrıntılı etkileşim durumlarına göre LumaVeil enerjisini ve aurora akışını ilerletir:
+    /// - `is_generating` / `is_thinking`: tam canlı, akışkan aurora dalgası
+    /// - `composer_active_interaction` (hover veya aktif yazım): zengin, canlı akan cam kenar parıltısı
+    /// - `composer_focused_resting` (odakta ama kullanıcı yazmayı bıraktı): sabit zarif cam parıltısı (0 FPS uyku)
+    /// - Tam boşta: `0.0`'a sönümlenir ve kesin 0 FPS IdleSleep moduna girer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_activity(
+        &mut self,
+        dt: f32,
+        is_generating: bool,
+        is_thinking: bool,
+        composer_active_interaction: bool,
+        composer_focused_resting: bool,
+        intensity: f32,
+        reduce_motion: bool,
+    ) -> bool {
+        let clamped_intensity = intensity.clamp(0.25, 1.25);
+        let active_ai = is_generating || is_thinking;
+        self.is_flowing = active_ai || composer_active_interaction;
+
+        self.target_energy = if active_ai {
+            1.16 * clamped_intensity
+        } else if composer_active_interaction {
+            0.78 * clamped_intensity
+        } else if composer_focused_resting {
+            0.46 * clamped_intensity
         } else {
             0.0
         };
@@ -195,7 +239,7 @@ impl LumaVeilController {
         if reduce_motion {
             self.energy = self.target_energy;
         } else if is_transitioning {
-            let speed = if diff > 0.0 { 7.2 } else { 4.4 };
+            let speed = if diff > 0.0 { 8.4 } else { 4.8 };
             let factor = 1.0 - (-speed * dt.clamp(0.0005, 0.05)).exp();
             self.energy += diff * factor;
         } else {
@@ -207,7 +251,9 @@ impl LumaVeilController {
         }
 
         if self.is_flowing && !reduce_motion {
-            self.phase = (self.phase + dt * 1.48) % (std::f32::consts::TAU * 64.0);
+            let phase_speed = if active_ai { 1.62 } else { 0.88 };
+            self.phase = (self.phase + dt.clamp(0.0005, 0.05) * phase_speed)
+                % (std::f32::consts::TAU * 64.0);
         }
 
         (self.is_flowing && !reduce_motion) || is_transitioning
@@ -215,6 +261,10 @@ impl LumaVeilController {
 
     pub fn is_awake(&self) -> bool {
         self.energy > 0.002
+    }
+
+    pub fn energy(&self) -> f32 {
+        self.energy
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -596,10 +646,20 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-// 8-bit color banding'i tamamen yok eden Interleaved Gradient Noise (IGN)
+// 8-bit color banding'i tamamen yok eden Triangular-PDF Interleaved Gradient Noise (IGN)
+fn ign_raw(pixel_xy: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(pixel_xy, vec2<f32>(0.06711056, 0.00583715))));
+}
+
 fn ign_dither(pixel_xy: vec2<f32>) -> f32 {
-    let n = fract(52.9829189 * fract(dot(pixel_xy, vec2<f32>(0.06711056, 0.00583715))));
-    return (n - 0.5) / 255.0;
+    let n1 = ign_raw(pixel_xy);
+    let n2 = ign_raw(pixel_xy + vec2<f32>(17.0, 31.0));
+    return (n1 - n2) / 255.0;
+}
+
+fn smootherstep(x: f32) -> f32 {
+    let t = clamp(x, 0.0, 1.0);
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
 
 fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
@@ -608,23 +668,26 @@ fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
 }
 
 fn gemini_aurora_palette(t: f32) -> vec3<f32> {
-    let c_sapphire = vec3<f32>(0.420, 0.690, 1.000);
-    let c_indigo   = vec3<f32>(0.560, 0.560, 1.000);
-    let c_orchid   = vec3<f32>(0.780, 0.490, 0.990);
-    let c_magenta  = vec3<f32>(0.930, 0.480, 0.880);
-    let c_cyan     = vec3<f32>(0.360, 0.910, 1.000);
+    let c_electric = vec3<f32>(0.295, 0.565, 1.000);
+    let c_sapphire = vec3<f32>(0.420, 0.725, 1.000);
+    let c_indigo   = vec3<f32>(0.545, 0.475, 1.000);
+    let c_orchid   = vec3<f32>(0.835, 0.440, 1.000);
+    let c_magenta  = vec3<f32>(0.975, 0.435, 0.825);
+    let c_cyan     = vec3<f32>(0.245, 0.935, 1.000);
 
-    let x = fract(t) * 5.0;
+    let x = fract(t) * 6.0;
     if (x < 1.0) {
-        return mix(c_sapphire, c_indigo, smoothstep(0.0, 1.0, x));
+        return mix(c_electric, c_sapphire, smootherstep(x));
     } else if (x < 2.0) {
-        return mix(c_indigo, c_orchid, smoothstep(0.0, 1.0, x - 1.0));
+        return mix(c_sapphire, c_indigo, smootherstep(x - 1.0));
     } else if (x < 3.0) {
-        return mix(c_orchid, c_magenta, smoothstep(0.0, 1.0, x - 2.0));
+        return mix(c_indigo, c_orchid, smootherstep(x - 2.0));
     } else if (x < 4.0) {
-        return mix(c_magenta, c_cyan, smoothstep(0.0, 1.0, x - 3.0));
+        return mix(c_orchid, c_magenta, smootherstep(x - 3.0));
+    } else if (x < 5.0) {
+        return mix(c_magenta, c_cyan, smootherstep(x - 4.0));
     } else {
-        return mix(c_cyan, c_sapphire, smoothstep(0.0, 1.0, x - 4.0));
+        return mix(c_cyan, c_electric, smootherstep(x - 5.0));
     }
 }
 
@@ -698,33 +761,49 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let light_attenuation = select(1.0, 0.76, u.is_light != 0u);
 
     if (u.mode == 0u) {
-        // Quad, yazma kutusunun her kenarından 24 px dışarı taşırılır.
-        // Hem SDF dış sönümlemesi (d >= 14 px -> 0.0) hem de quad kenar penceresi
-        // (kenardan 6..12 px içeride 0.0) ile köşeli çerçeve oluşumu matematiksel olarak imkansızdır.
-        let pad = 24.0;
+        // Quad, yazma kutusunun her kenarından 28 px dışarı taşırılır.
+        // Hem SDF dış sönümlemesi (d >= 18 px -> 0.0) hem de quad kenar penceresi
+        // (kenardan 5..11 px içeride 0.0) ile köşeli çerçeve oluşumu matematiksel olarak imkansızdır.
+        let pad = 28.0;
         let half_box = max(center - vec2<f32>(pad, pad), vec2<f32>(4.0, 4.0));
         let radius = min(u.corner_radius, min(half_box.x, half_box.y));
         let d = sd_rounded_box(rel, half_box, radius);
 
+        // 4 yuvarlatılmış köşe boyunca akıcı yörünge aurora renk geçişi (açısal + dalga harmanı)
+        let perim_angle = atan2(rel.y * 1.45, rel.x) / 6.2831853 + 0.5;
+        let orbit_pos = perim_angle + t * 0.145 + wave1 * 0.065 + wave2 * 0.045;
+        let orbit_rgb = gemini_aurora_palette(orbit_pos);
+        let rim_glint = pow(0.5 + 0.5 * sin(perim_angle * 12.56637 - t * 2.15 + wave1 * 1.1), 4.5) * 0.34;
+        let composer_rgb = min(orbit_rgb * (1.06 + 0.08 * wave2) + vec3<f32>(0.86, 0.94, 1.0) * rim_glint, vec3<f32>(1.22));
+
         let quad_edge_dist = min(min(px.x, size.x - px.x), min(px.y, size.y - px.y));
-        let quad_window = smoothstep(6.0, 12.0, quad_edge_dist);
+        let quad_window = smoothstep(5.0, 11.0, quad_edge_dist);
 
-        let outer_window = smoothstep(14.0, 0.0, d);
-        let hairline_env = smoothstep(5.0, 0.0, abs(d));
+        // Analitik SDF anti-aliasing: yuvarlatılmış köşelerde sıfır tırtıklanma (zero jaggedness)
+        let aa = clamp(fwidth(d), 0.70, 1.60);
+        let rim_core = smoothstep(aa + 1.45, 0.0, abs(d)) * (0.94 + rim_glint * 0.42);
+        let mid_glow = exp(-abs(d) * 0.46) * smoothstep(9.5, 0.0, abs(d)) * 0.46;
 
-        // İç öpücük (inner_kiss) YALNIZCA d < 0 (kutu içi) piksellerle kesin olarak sınırlıdır!
-        let inside_only = smoothstep(0.5, -0.5, d);
-        let inner_band = smoothstep(-7.5, 0.0, d) * inside_only;
+        let outer_window = smoothstep(18.0, 0.0, d);
+        let soft_halo = exp(-max(d, 0.0) * 0.21) * outer_window * outer_window * 0.42;
 
-        let crisp_hairline = exp(-abs(d) * 1.45) * (0.76 + prism_glint * 0.35) * hairline_env;
-        let soft_halo = exp(-max(d, 0.0) * 0.34) * outer_window * outer_window * 0.34;
-        let inner_kiss = exp(-max(-d, 0.0) * 0.36) * inner_band * 0.10;
+        // İç cam yansıması (inner_kiss) YALNIZCA d < 0 (kutu içi) piksellerle kesin olarak sınırlıdır!
+        let inside_only = smoothstep(0.45, -0.45, d);
+        let inner_band = smoothstep(-8.5, 0.0, d) * inside_only;
+        let inner_kiss = exp(-max(-d, 0.0) * 0.32) * inner_band * 0.14;
 
-        alpha = clamp(
-            (crisp_hairline + soft_halo + inner_kiss) * quad_window * u.energy * light_attenuation,
+        let border_alpha = clamp(
+            (rim_core + mid_glow + soft_halo + inner_kiss) * quad_window * u.energy * light_attenuation,
             0.0,
-            0.88,
+            0.94,
         );
+
+        if (border_alpha < 0.002) {
+            discard;
+        }
+        let border_dither = ign_dither(in.clip_pos.xy) * smoothstep(0.002, 0.04, border_alpha);
+        let premul = max(composer_rgb * border_alpha + vec3<f32>(border_dither), vec3<f32>(0.0));
+        return vec4<f32>(premul, clamp(border_alpha, 0.0, 1.0));
     } else if (u.mode == 1u) {
         let edge_fade = smoothstep(0.0, 0.14, in.uv.x) * smoothstep(1.0, 0.86, in.uv.x);
         let bottom_cut = smoothstep(size.y, size.y * 0.12, px.y);
@@ -775,6 +854,20 @@ mod tests {
         }
         assert!(settled, "LumaVeil boşta yeniden çizim istemeyi durdurmalıdır");
         assert!(!ctrl.is_awake(), "LumaVeil boşta tamamen uyumalıdır");
+
+        // Odakta ama kullanıcı yazmayı bıraktığında sabit parıltıya oturup 0 FPS uykuya geçmeli
+        let mut resting_settled = false;
+        for _ in 0..300 {
+            if !ctrl.step_with_activity(1.0 / 60.0, false, false, false, true, 1.0, false) {
+                resting_settled = true;
+                break;
+            }
+        }
+        assert!(
+            resting_settled,
+            "Odakta hareketsiz beklerken LumaVeil 0 FPS uykuya geçmelidir"
+        );
+        assert!(ctrl.is_awake());
     }
 
     #[test]
@@ -790,6 +883,19 @@ mod tests {
         }
         assert!(settled);
         assert!((glow.eased() - 1.0).abs() < 0.001);
+
+        // Sohbete geçilince aniden kesilmek yerine yumuşakça fade-out olup 0.0'da uyumalı
+        assert!(glow.step(1.0 / 60.0, false, false));
+        assert!(glow.is_visible_or_fading());
+        let mut faded_out = false;
+        for _ in 0..90 {
+            if !glow.step(1.0 / 60.0, false, false) {
+                faded_out = true;
+                break;
+            }
+        }
+        assert!(faded_out, "WelcomeGlow fade-out sonrası 0 FPS uykuya geçmelidir");
+        assert!(!glow.is_visible_or_fading());
     }
 
     #[test]
@@ -798,16 +904,16 @@ mod tests {
             let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
         };
-        // Kutu dışındaki d >= 14.0 piksellerinde inner_kiss, soft_halo ve crisp_hairline tam 0.0 olmalı
-        for d in [14.0_f32, 16.0, 20.0, 24.0] {
-            let outer_window = smoothstep(14.0, 0.0, d);
-            let hairline_env = smoothstep(5.0, 0.0, d.abs());
-            let inside_only = smoothstep(0.5, -0.5, d);
-            let inner_band = smoothstep(-7.5, 0.0, d) * inside_only;
-            let crisp_hairline = (-d.abs() * 1.45).exp() * 0.86 * hairline_env;
-            let soft_halo = (-d.max(0.0) * 0.34).exp() * outer_window * outer_window * 0.34;
-            let inner_kiss = (-(-d).max(0.0) * 0.36).exp() * inner_band * 0.10;
-            let total = crisp_hairline + soft_halo + inner_kiss;
+        // Kutu dışındaki d >= 18.0 piksellerinde rim_core, mid_glow, soft_halo ve inner_kiss tam 0.0 olmalı
+        for d in [18.0_f32, 20.0, 24.0, 28.0] {
+            let outer_window = smoothstep(18.0, 0.0, d);
+            let rim_core = smoothstep(2.45, 0.0, d.abs()) * 1.10;
+            let mid_glow = (-d.abs() * 0.46).exp() * smoothstep(9.5, 0.0, d.abs()) * 0.46;
+            let soft_halo = (-d.max(0.0) * 0.21).exp() * outer_window * outer_window * 0.42;
+            let inside_only = smoothstep(0.45, -0.45, d);
+            let inner_band = smoothstep(-8.5, 0.0, d) * inside_only;
+            let inner_kiss = (-(-d).max(0.0) * 0.32).exp() * inner_band * 0.14;
+            let total = rim_core + mid_glow + soft_halo + inner_kiss;
             assert_eq!(total, 0.0, "d={d} noktasında dış parıltı tam 0.0 olmalı");
         }
     }

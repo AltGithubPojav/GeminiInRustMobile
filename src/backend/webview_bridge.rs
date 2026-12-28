@@ -75,6 +75,9 @@ pub enum BridgeCommand {
     LoadMoreConversations {
         request_id: u64,
     },
+    DeleteConversation {
+        remote_id: String,
+    },
     RefreshModels,
     SelectModel {
         request_id: u64,
@@ -149,6 +152,11 @@ pub enum BridgeEvent {
         request_id: u64,
         remote_id: String,
         reason: String,
+    },
+    ConversationDeleteResult {
+        remote_id: String,
+        succeeded: bool,
+        reason: Option<String>,
     },
     ProfileSynced(UserProfile),
     ModelsSynced {
@@ -393,6 +401,12 @@ enum IncomingWebMessage {
         remote_id: String,
         reason: String,
     },
+    ConversationDeleteResult {
+        remote_id: String,
+        succeeded: bool,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     Profile {
         name: String,
         avatar_url: Option<String>,
@@ -631,8 +645,8 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
   function findSidebarTitleForRemoteId(remoteId) {
     if (!remoteId) return null;
     try {
-      if (typeof discoveredConversations !== 'undefined' && discoveredConversations.has(remoteId)) {
-        const cached = discoveredConversations.get(remoteId);
+      if (Array.isArray(discoveredConversations)) {
+        const cached = discoveredConversations.find((item) => item && item.id === remoteId);
         if (cached && cached.title && !isDisallowedConversationTitle(cached.title)) {
           return cached.title;
         }
@@ -1020,8 +1034,11 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
   const INITIAL_HISTORY_TARGET = 50;
   let lastConvHash = '';
   let triedExpandingNav = false;
-  const discoveredConversations = new Map();
-  let discoveredNextOrder = 0;
+  // Kesin üstten-alta DOM/görsel sırasını koruyan sıralı dizi (asla HashMap/sondan ekleme ile sırayı bozmaz)
+  let discoveredConversations = [];
+  // Silinmekte olan veya silinmesi DOM'da doğrulanan sohbet ID'leri (Yenile/SyncAll hortlamasını engeller)
+  const deletedConversationIds = new Set();
+  let sidebarDeleteBusy = false;
 
   const RESERVED_APP_ROUTES = new Set([
     'settings', 'activity', 'myactivity', 'accounts', 'account', 'profile',
@@ -1195,6 +1212,20 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     return row;
   }
 
+  function isVisiblePinNode(node) {
+    if (!node) return false;
+    try {
+      const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+      const st = view.getComputedStyle(node);
+      if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+      if (parseFloat(st.opacity || '1') <= 0.05) return false;
+      const r = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+      return !!(r && r.width > 1 && r.height > 1);
+    } catch (_) {
+      return false;
+    }
+  }
+
   function isElementPinned(el) {
     if (!el) return false;
     if (closestAcrossShadow(el, '[data-test-id*="pinned" i], .pinned-conversations')) {
@@ -1202,21 +1233,45 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     }
     const row = findSingleConversationRow(el);
     if (!row) return false;
-    const pinIcon = row.querySelector && row.querySelector(
-      'mat-icon[fonticon*="keep" i], mat-icon[fonticon*="pin" i], [data-mat-icon-name*="pin" i], [data-mat-icon-name*="keep" i], [aria-label*="Sabitlen" i], [aria-label*="Pinned" i], [aria-label*="Sabitlemeyi kaldır" i], [aria-label*="Unpin" i]'
-    );
-    if (pinIcon) return true;
-
-    // Güncel Base UI / lr26 Material Symbols pin ikonları (<span aria-hidden="true">keep</span> / push_pin)
     if (row.querySelectorAll) {
+      const pinNodes = row.querySelectorAll(
+        'mat-icon[fonticon*="keep" i], mat-icon[fonticon*="pin" i], [data-mat-icon-name*="pin" i], [data-mat-icon-name*="keep" i], [data-test-id*="pin" i], [aria-label*="Sabitlen" i], [aria-label*="Pinned" i], [aria-label*="Sabitlemeyi kaldır" i], [aria-label*="Unpin" i], [aria-label*="Закреплен" i], [aria-label*="Открепить" i]'
+      );
+      for (let i = 0; i < pinNodes.length; i++) {
+        const pn = pinNodes[i];
+        const fi = (pn.getAttribute('fonticon') || pn.getAttribute('data-mat-icon-name') || '').toLowerCase();
+        if (fi.includes('keep_off') || fi.includes('unpinned')) continue;
+        if (isVisiblePinNode(pn)) return true;
+      }
+
+      // Güncel Base UI / lr26 Material Symbols pin ikonları (<span aria-hidden="true">keep</span> / push_pin)
       const iconSpans = row.querySelectorAll('[aria-hidden="true"], .google-symbols, [class*="material-symbols"], [class*="material-icons"], mat-icon');
-      for (const sp of iconSpans) {
+      for (let i = 0; i < iconSpans.length; i++) {
+        const sp = iconSpans[i];
         const glyph = (sp.textContent || '').trim().toLowerCase();
         if (glyph === 'keep' || glyph === 'keep_filled' || glyph === 'keep_pin' || glyph === 'push_pin' || glyph === 'pin') {
-          return true;
+          if (isVisiblePinNode(sp)) return true;
         }
       }
     }
+    return false;
+  }
+
+  function isConversationRowActiveOrHovered(el) {
+    if (!el) return false;
+    try {
+      const row = findSingleConversationRow(el) || el;
+      if (
+        el.getAttribute('aria-current') === 'page' ||
+        el.getAttribute('aria-selected') === 'true' ||
+        row.getAttribute('aria-current') === 'page' ||
+        row.getAttribute('aria-selected') === 'true' ||
+        (el.matches && el.matches(':hover')) ||
+        (row.matches && row.matches(':hover'))
+      ) {
+        return true;
+      }
+    } catch (_) {}
     return false;
   }
 
@@ -1295,84 +1350,562 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     return '';
   }
 
+  /// Sohbet öğelerini Gemini sol menüsündeki birebir görsel (üstten alta) sıraya göre sıralar.
+  /// Sanal (virtualized) listelerde `transform: translateY(...)` ile DOM düğümleri yeniden
+  /// kullanılsa bile `rect.top` kesin kronolojik/görsel sırayı verir; görünür olmayan (0x0)
+  /// düğümler geçişsiz (intransitive) sıralama bozukluğu yaratmasın diye her zaman sona alınır.
+  function sortSidebarElementsTopToBottom(els) {
+    const withMeta = els.map((el, idx) => {
+      let top = null;
+      try {
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (r && (r.width > 0 || r.height > 0)) {
+          top = r.top;
+        }
+      } catch (_) {}
+      return { el, idx, top };
+    });
+    withMeta.sort((a, b) => {
+      const aVis = a.top !== null;
+      const bVis = b.top !== null;
+      if (aVis !== bVis) {
+        return aVis ? -1 : 1;
+      }
+      if (aVis && bVis && Math.abs(a.top - b.top) > 1.0) {
+        return a.top - b.top;
+      }
+      if (a.el !== b.el && typeof a.el.compareDocumentPosition === 'function') {
+        try {
+          const pos = a.el.compareDocumentPosition(b.el);
+          if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+          if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+        } catch (_) {}
+      }
+      return a.idx - b.idx;
+    });
+    return withMeta.map((m) => m.el);
+  }
+
   /// Tüm sol kenar çubuğu bölümlerindeki (sabitlenmiş + tümü + aktif/seçili satır) sohbet öğelerini
-  /// DOM sırasıyla toplar; tek bir ilk `conversations-list` konteyneriyle sınırlı kalmaz.
+  /// gerçek görsel/DOM sırasıyla toplar; tek bir ilk `conversations-list` konteyneriyle sınırlı kalmaz.
   function collectSidebarConversationCandidates() {
     const raw = queryAllDeep(
       'a[href*="/app/"], [data-test-id="conversation"], [data-test-id="conversation-item"], [data-conversation-id], [aria-current="page"]',
       document
     );
-    return raw.filter((el) => !isDisallowedConversationElement(el));
+    return sortSidebarElementsTopToBottom(raw.filter((el) => !isDisallowedConversationElement(el)));
   }
 
   function collectVisibleConversationItems() {
     const seen = new Set();
     const items = [];
     const candidates = collectSidebarConversationCandidates();
+    const prevPinnedIds = new Set(
+      discoveredConversations.filter((c) => c && c.pinned).map((c) => c.id)
+    );
 
     for (const el of candidates) {
       const id = extractConversationIdFromElement(el);
-      if (!id || seen.has(id)) continue;
+      if (!id || seen.has(id) || deletedConversationIds.has(id)) continue;
       const title = cleanConversationTitle(el);
       if (!title || isDisallowedConversationTitle(title)) continue;
       seen.add(id);
-      items.push({ id, title, pinned: isElementPinned(el) });
+      const pinned = isElementPinned(el);
+      const activeOrHover = isConversationRowActiveOrHovered(el);
+      items.push({ id, title, pinned, _activeOrHover: activeOrHover });
       if (items.length >= 2000) break;
     }
-    return items;
-  }
 
-  function mergeVisibleIntoDiscovered(resetFromTop) {
-    const visible = collectVisibleConversationItems();
-    if (resetFromTop && visible.length > 0) {
-      const prevEntries = Array.from(discoveredConversations.values())
-        .sort((a, b) => a.order - b.order);
-      discoveredConversations.clear();
-      discoveredNextOrder = 0;
-      for (const item of visible) {
-        discoveredConversations.set(item.id, {
-          id: item.id,
-          title: item.title,
-          pinned: item.pinned,
-          order: discoveredNextOrder++
-        });
-      }
-      for (const old of prevEntries) {
-        if (!discoveredConversations.has(old.id)) {
-          discoveredConversations.set(old.id, {
-            id: old.id,
-            title: old.title,
-            pinned: old.pinned,
-            order: discoveredNextOrder++
-          });
+    // Sabitlenmiş bir sohbet hover/seçili durumdayken Gemini sağdaki pin ikonunu geçici olarak
+    // `more_vert` (3 nokta) düğmesiyle değiştirebilir. Görsel DOM sırasına göre sabitlenmiş
+    // bloğun içinde duran bu tür satırların aşağı kaymasını önle.
+    let lastPinnedIdx = -1;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].pinned) lastPinnedIdx = i;
+    }
+    if (lastPinnedIdx > 0) {
+      for (let i = 0; i < lastPinnedIdx; i++) {
+        if (!items[i].pinned && (items[i]._activeOrHover || prevPinnedIds.has(items[i].id))) {
+          items[i].pinned = true;
         }
       }
-      return visible.length;
     }
 
-    let added = 0;
-    for (const item of visible) {
-      const existing = discoveredConversations.get(item.id);
-      if (existing) {
-        if (item.title) existing.title = item.title;
-        existing.pinned = item.pinned;
+    return items.map(({ id, title, pinned }) => ({ id, title, pinned }));
+  }
+
+  function normalizeOrderedConversations(list) {
+    const seen = new Set();
+    const pinned = [];
+    const unpinned = [];
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (!item || !item.id || seen.has(item.id) || deletedConversationIds.has(item.id)) continue;
+      seen.add(item.id);
+      const clean = { id: item.id, title: item.title, pinned: !!item.pinned };
+      if (clean.pinned) {
+        pinned.push(clean);
       } else {
-        discoveredConversations.set(item.id, {
-          id: item.id,
-          title: item.title,
-          pinned: item.pinned,
-          order: discoveredNextOrder++
-        });
-        added++;
+        unpinned.push(clean);
       }
     }
-    return added;
+    return pinned.concat(unpinned);
+  }
+
+  /// Yeni oluşturulan veya mesaj atılan sohbeti sabitlenmişlerin hemen altına (en üste) alır.
+  function promoteDiscoveredConversationToTop(remoteId, title) {
+    if (!remoteId) return;
+    const cleanTitle = (title && !isDisallowedConversationTitle(title)) ? title.trim() : '';
+    const idx = discoveredConversations.findIndex((c) => c.id === remoteId);
+    if (idx >= 0) {
+      const existing = discoveredConversations[idx];
+      if (cleanTitle) existing.title = cleanTitle;
+      if (!existing.pinned) {
+        discoveredConversations.splice(idx, 1);
+        const firstUnpinned = discoveredConversations.findIndex((c) => !c.pinned);
+        const insertAt = firstUnpinned >= 0 ? firstUnpinned : discoveredConversations.length;
+        discoveredConversations.splice(insertAt, 0, existing);
+      }
+    } else if (cleanTitle) {
+      const firstUnpinned = discoveredConversations.findIndex((c) => !c.pinned);
+      const insertAt = firstUnpinned >= 0 ? firstUnpinned : discoveredConversations.length;
+      discoveredConversations.splice(insertAt, 0, { id: remoteId, title: cleanTitle, pinned: false });
+    }
+  }
+
+  /// Kaydırılmış pencerede canlı DOM öğelerinin eski önbellek indeksleri arasında
+  /// en uzun artan alt dizinin (LIS) başlangıç indeksini bularak pencerenin gerçek
+  /// yerleşim çapasını hesaplar; yukarı veya aşağı taşınan aykırı öğeler doğru yere taşınır.
+  function computeLisAnchorOldIndex(oldIndices) {
+    const n = oldIndices.length;
+    if (n === 0) return -1;
+    const dpLen = new Array(n).fill(1);
+    const dpFirst = oldIndices.slice();
+    let bestLen = 1;
+    let bestFirst = oldIndices[0];
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < i; j++) {
+        if (oldIndices[j] < oldIndices[i]) {
+          const candLen = dpLen[j] + 1;
+          const candFirst = dpFirst[j];
+          if (candLen > dpLen[i] || (candLen === dpLen[i] && candFirst < dpFirst[i])) {
+            dpLen[i] = candLen;
+            dpFirst[i] = candFirst;
+          }
+        }
+      }
+      if (dpLen[i] > bestLen || (dpLen[i] === bestLen && dpFirst[i] < bestFirst)) {
+        bestLen = dpLen[i];
+        bestFirst = dpFirst[i];
+      }
+    }
+    return bestFirst;
+  }
+
+  /// Canlı DOM'dan okunan görsel üstten-alta sohbet listesini tek yetkili kaynak (single source
+  /// of truth) kabul ederek birleştirir:
+  /// - Üstteyken (`resetFromTop`, `scrollTop <= 24` veya üst eşleşme): `visible` birebir öne konur;
+  ///   eskiden altta kayıtlı olan bir sohbet canlı DOM'da üste çıktıysa anında gerçek konumuna taşınır.
+  /// - Aşağı kaydırılmış sanal pencerede LIS çapa algoritmasıyla `visible` bloğu canlı DOM'daki
+  ///   birebir sırasıyla yerleştirilir (eski önbellek indeksinde asla donup kalmaz), alttaki
+  ///   chunk'lar da bozulmadan korunur.
+  function mergeVisibleIntoDiscovered(resetFromTop) {
+    const visible = collectVisibleConversationItems();
+    if (visible.length === 0) return 0;
+
+    const prevIds = new Set(discoveredConversations.map((c) => c.id));
+    let newlyAdded = 0;
+    for (let i = 0; i < visible.length; i++) {
+      if (!prevIds.has(visible[i].id)) newlyAdded++;
+    }
+
+    const visibleIds = new Set(visible.map((v) => v.id));
+    const scroller = findSidebarScrollContainer();
+    const scrollerNearTop = !scroller || (scroller.scrollTop || 0) <= 24;
+    const firstPrev = discoveredConversations.length > 0 ? discoveredConversations[0] : null;
+    const firstPrevPinned = discoveredConversations.find((c) => c.pinned) || null;
+    const firstVisPinned = visible.find((c) => c.pinned) || null;
+    const visibleStartsAtTop =
+      resetFromTop ||
+      discoveredConversations.length === 0 ||
+      scrollerNearTop ||
+      visible.length >= discoveredConversations.length ||
+      (firstPrev && visible[0].id === firstPrev.id) ||
+      (firstPrevPinned && firstVisPinned && firstVisPinned.id === firstPrevPinned.id);
+
+    if (visibleStartsAtTop) {
+      const tail = discoveredConversations.filter((old) => !visibleIds.has(old.id));
+      discoveredConversations = normalizeOrderedConversations(visible.concat(tail));
+      return resetFromTop ? visible.length : newlyAdded;
+    }
+
+    // Aşağı kaydırılmış pencerede dahi `visible` içindeki öğeler canlı DOM sırasına göre
+    // yeniden konumlandırılır; önceki önbellekte altta kalmış bir sohbet üste çıktıysa taşınır.
+    const oldIndexById = new Map();
+    for (let i = 0; i < discoveredConversations.length; i++) {
+      oldIndexById.set(discoveredConversations[i].id, i);
+    }
+    const existingOldIndices = [];
+    for (let i = 0; i < visible.length; i++) {
+      const idx = oldIndexById.get(visible[i].id);
+      if (idx !== undefined) existingOldIndices.push(idx);
+    }
+
+    const anchorOldIdx =
+      existingOldIndices.length > 0
+        ? computeLisAnchorOldIndex(existingOldIndices)
+        : discoveredConversations.length;
+
+    const before = [];
+    const after = [];
+    for (let i = 0; i < discoveredConversations.length; i++) {
+      const old = discoveredConversations[i];
+      if (visibleIds.has(old.id)) continue;
+      if (i < anchorOldIdx) {
+        before.push(old);
+      } else {
+        after.push(old);
+      }
+    }
+
+    discoveredConversations = normalizeOrderedConversations(
+      before.concat(visible).concat(after)
+    );
+    return newlyAdded;
   }
 
   function getOrderedDiscoveredConversations() {
-    return Array.from(discoveredConversations.values())
-      .sort((a, b) => ((b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)) || (a.order - b.order))
+    return discoveredConversations
+      .filter((c) => c && c.id && !deletedConversationIds.has(c.id))
       .map(({ id, title, pinned }) => ({ id, title, pinned }));
+  }
+
+  // -------------------------------------------------------------------------
+  // 3B. Gerçek Gemini DOM Sohbet Silme (3 Nokta Menü -> Sil -> Onay Dialogu -> Doğrulama)
+  // -------------------------------------------------------------------------
+  function findRawSidebarConversationElement(remoteId) {
+    if (!remoteId) return null;
+    const candidates = collectSidebarConversationCandidates();
+    for (let i = 0; i < candidates.length; i++) {
+      if (extractConversationIdFromElement(candidates[i]) === remoteId) {
+        return candidates[i];
+      }
+    }
+    return null;
+  }
+
+  function dispatchHoverEvents(el) {
+    if (!el) return;
+    try {
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      const cx = rect ? rect.left + rect.width * 0.5 : 80;
+      const cy = rect ? rect.top + rect.height * 0.5 : 80;
+      const init = { bubbles: true, cancelable: true, clientX: cx, clientY: cy };
+      el.dispatchEvent(new PointerEvent('pointerover', init));
+      el.dispatchEvent(new PointerEvent('pointerenter', { ...init, bubbles: false }));
+      el.dispatchEvent(new MouseEvent('mouseover', init));
+      el.dispatchEvent(new MouseEvent('mouseenter', { ...init, bubbles: false }));
+      el.dispatchEvent(new MouseEvent('mousemove', init));
+    } catch (_) {}
+  }
+
+  function findRowActionMenuButton(convEl) {
+    if (!convEl) return null;
+    const searchScopes = [];
+    const row = findSingleConversationRow(convEl);
+    if (row) searchScopes.push(row);
+    if (convEl !== row) searchScopes.push(convEl);
+    // Bazı lr26 satırlarında `<a>` ve 3 nokta `<button>` aynı tek-sohbetli üst sarmalayıcıda kardeştir
+    if (row) {
+      const p = parentAcrossShadow(row);
+      if (p && p !== document.body && !isInsideChatTurnOrComposer(p)) {
+        try {
+          const convCount = p.querySelectorAll(
+            'a[href*="/app/"], [data-test-id="conversation"], [data-test-id="conversation-item"], [data-conversation-id]'
+          ).length;
+          if (convCount <= 1) searchScopes.push(p);
+        } catch (_) {}
+      }
+    }
+
+    for (const scope of searchScopes) {
+      const direct = queryOneDeep(
+        'button[data-test-id="actions-menu-button"], button[data-test-id*="actions-menu" i], button[data-test-id*="more-options" i], button[aria-haspopup="menu"]',
+        scope
+      );
+      if (direct && !direct.disabled) return direct;
+
+      const btns = queryAllDeep('button, [role="button"]', scope);
+      for (let i = 0; i < btns.length; i++) {
+        const b = btns[i];
+        if (!b || b === convEl || b.disabled) continue;
+        const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+        const tid = (b.getAttribute('data-test-id') || '').toLowerCase();
+        const rawTxt = (b.textContent || '').trim().toLowerCase();
+        if (
+          tid.includes('menu') ||
+          tid.includes('action') ||
+          tid.includes('more') ||
+          /seçenek|diğer|option|action|more|menü|menu|действ|ещё|еще|параметр/.test(aria) ||
+          rawTxt === 'more_vert' ||
+          rawTxt === 'more_horiz' ||
+          hasIconKeyword(b, /more_vert|more_horiz/i)
+        ) {
+          return b;
+        }
+      }
+    }
+    return null;
+  }
+
+  function collectOpenContextOverlays() {
+    const out = [];
+    const seen = new Set();
+    const sel = '[role="menu"], .mat-mdc-menu-panel, .cdk-overlay-pane [role="menu"], [data-base-ui-portal] [role="menu"], [data-base-ui-portal]';
+    const found = queryAllDeep(sel, document);
+    for (let i = 0; i < found.length; i++) {
+      const el = found[i];
+      if (!seen.has(el) && isElementUsable(el, false)) {
+        seen.add(el);
+        out.push(el);
+      }
+    }
+    return out;
+  }
+
+  function findDeleteMenuItemInOverlay(menuRoot) {
+    if (!menuRoot) return null;
+    const direct = queryOneDeep(
+      '[data-test-id="delete-button"], [data-test-id*="delete" i], [role="menuitem"][aria-label*="Sil" i], [role="menuitem"][aria-label*="Delete" i], [role="menuitem"][aria-label*="Удалить" i]',
+      menuRoot
+    );
+    if (direct && isElementUsable(direct, false)) return direct;
+
+    const items = queryAllDeep('[role="menuitem"], button, [role="option"]', menuRoot);
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!isElementUsable(it, false)) continue;
+      if (hasIconKeyword(it, /^(delete(_outline|_forever)?|trash|delete_sweep)$/i)) {
+        return it;
+      }
+      const lines = extractCleanTextLines(it);
+      const joined = lines.join(' ').trim().toLocaleLowerCase('tr-TR');
+      if (/^(sil|sohbeti sil|delete|delete chat|remove|удалить|удалить чат)$/i.test(joined)) {
+        return it;
+      }
+    }
+    return null;
+  }
+
+  function findConfirmDeleteButtonInDialogs() {
+    const dialogSels = [
+      '[role="alertdialog"]',
+      '[role="dialog"]',
+      'mat-dialog-container',
+      '.mat-mdc-dialog-container',
+      '.cdk-overlay-pane',
+      '[data-base-ui-portal]'
+    ];
+    const dialogs = queryAllDeep(dialogSels.join(', '), document).filter((d) => isElementUsable(d, false));
+
+    // En son açılan üst katman dialogdan geriye doğru ara
+    for (let dIdx = dialogs.length - 1; dIdx >= 0; dIdx--) {
+      const dlg = dialogs[dIdx];
+      // Menü panelini onay dialoguyla karıştırma
+      if (dlg.getAttribute && dlg.getAttribute('role') === 'menu') continue;
+
+      const directConfirm = queryOneDeep(
+        'button[data-test-id="confirm-button"], button[data-test-id*="confirm" i], button[data-test-id*="delete-confirm" i]',
+        dlg
+      );
+      if (directConfirm && !directConfirm.disabled && isElementUsable(directConfirm, false)) {
+        return directConfirm;
+      }
+
+      const btns = queryAllDeep('button, [role="button"]', dlg);
+      let candidate = null;
+      for (let i = 0; i < btns.length; i++) {
+        const b = btns[i];
+        if (!b || b.disabled || !isElementUsable(b, false)) continue;
+        // Bağlam menüsü öğelerini (role="menuitem") onay butonu sanma
+        if (b.getAttribute('role') === 'menuitem') continue;
+        const lines = extractCleanTextLines(b);
+        const joined = lines.join(' ').trim().toLocaleLowerCase('tr-TR');
+        const aria = (b.getAttribute('aria-label') || '').trim().toLocaleLowerCase('tr-TR');
+        if (/^(iptal|vazgeç|cancel|close|kapat|отмена|закрыть)$/i.test(joined) || /^(iptal|cancel|close|отмена)$/i.test(aria)) {
+          continue;
+        }
+        if (
+          /^(sil|evet,?\s*sil|kalıcı olarak sil|sohbeti sil|onayla|delete|delete chat|confirm|remove|удалить|подтвердить)$/i.test(joined) ||
+          /^(sil|delete|confirm|удалить)$/i.test(aria)
+        ) {
+          candidate = b;
+        }
+      }
+      if (candidate) return candidate;
+    }
+    return null;
+  }
+
+  async function deleteConversation(remoteId) {
+    const cleanId = (remoteId || '').trim();
+    if (!cleanId) return;
+
+    // 1. Anında tombstone ekle ve yerel önbellekten sil (arada çalışan sync/Yenile geri getiremesin)
+    deletedConversationIds.add(cleanId);
+    discoveredConversations = discoveredConversations.filter((c) => c && c.id !== cleanId);
+    lastConvHash = '';
+
+    // Devam eden sayfalama/model işlemi varsa çakışmadan kısa süre bekle
+    if (sidebarPagingBusy || modelOpBusy || sidebarDeleteBusy) {
+      await waitUntil(() => !sidebarPagingBusy && !modelOpBusy && !sidebarDeleteBusy, 4500, 100);
+    }
+
+    sidebarDeleteBusy = true;
+    let failReason = null;
+    try {
+      await ensureSidebarOpenForScroll();
+      await sleep(120);
+
+      // 2. Hedef sohbet satırını bul (ekran dışındaysa yukarı/aşağı tarayarak DOM'a getir)
+      let targetEl = findRawSidebarConversationElement(cleanId);
+      if (!targetEl) {
+        const scrollers = findSidebarScrollContainers();
+        const savedTops = scrollers.map((sc) => (sc ? sc.scrollTop : 0));
+        for (const sc of scrollers) {
+          if (sc) sc.scrollTop = 0;
+        }
+        await sleep(120);
+        targetEl = findRawSidebarConversationElement(cleanId);
+        for (let step = 0; !targetEl && step < 12; step++) {
+          scrollSidebarDownStep(false);
+          await sleep(120);
+          targetEl = findRawSidebarConversationElement(cleanId);
+        }
+        if (!targetEl) {
+          scrollers.forEach((sc, i) => {
+            if (sc) sc.scrollTop = savedTops[i] || 0;
+          });
+        }
+      }
+
+      if (!targetEl) {
+        failReason = 'stage=row_not_found';
+      } else {
+        const row = findSingleConversationRow(targetEl) || targetEl;
+        try {
+          row.scrollIntoView({ block: 'center', behavior: 'instant' });
+        } catch (_) {}
+        await sleep(80);
+
+        // Hover-gizli 3 nokta butonunu uyandır
+        dispatchHoverEvents(row);
+        dispatchHoverEvents(targetEl);
+        await sleep(140);
+
+        let menuBtn = findRowActionMenuButton(targetEl);
+        if (!menuBtn) {
+          dispatchHoverEvents(row);
+          await sleep(180);
+          menuBtn = findRowActionMenuButton(targetEl);
+        }
+
+        if (!menuBtn) {
+          failReason = 'stage=menu_btn_not_found';
+        } else {
+          const beforeOverlays = new Set(collectOpenContextOverlays());
+          clickSingleElement(menuBtn);
+
+          let openedMenu = null;
+          await waitUntil(() => {
+            const ctrlId = menuBtn.getAttribute && menuBtn.getAttribute('aria-controls');
+            if (ctrlId) {
+              const controlled = findElementByIdDeep(ctrlId);
+              if (controlled && isElementUsable(controlled, false)) {
+                openedMenu = controlled;
+                return true;
+              }
+            }
+            const cur = collectOpenContextOverlays();
+            for (let i = cur.length - 1; i >= 0; i--) {
+              if (!beforeOverlays.has(cur[i]) && findDeleteMenuItemInOverlay(cur[i])) {
+                openedMenu = cur[i];
+                return true;
+              }
+            }
+            for (let i = cur.length - 1; i >= 0; i--) {
+              if (findDeleteMenuItemInOverlay(cur[i])) {
+                openedMenu = cur[i];
+                return true;
+              }
+            }
+            return false;
+          }, 1100, 60);
+
+          const deleteItem = openedMenu ? findDeleteMenuItemInOverlay(openedMenu) : null;
+          if (!deleteItem) {
+            failReason = 'stage=delete_item_not_found';
+          } else {
+            clickSingleElement(deleteItem);
+
+            // 3. Onay penceresini (confirmation dialog) bekle ve asıl Sil/Delete onay butonuna bas
+            let confirmBtn = null;
+            await waitUntil(() => {
+              confirmBtn = findConfirmDeleteButtonInDialogs();
+              return !!confirmBtn;
+            }, 1400, 60);
+
+            if (confirmBtn) {
+              clickSingleElement(confirmBtn);
+            }
+
+            // 4. Öğenin Gemini DOM'undan GERÇEKTEN kaybolmasını doğrula (readback verification)
+            const vanished = await waitUntil(() => {
+              return !findRawSidebarConversationElement(cleanId);
+            }, 3800, 120);
+
+            if (!vanished) {
+              failReason = confirmBtn ? 'stage=dom_still_present' : 'stage=confirm_btn_not_found';
+            }
+          }
+        }
+      }
+
+      if (!failReason) {
+        // Silme DOM'da kesin doğrulandı: tombstone korunur, önbellek temizlenir ve güncel liste yayınlanır
+        discoveredConversations = discoveredConversations.filter((c) => c && c.id !== cleanId);
+        lastConvHash = '';
+        emitDiscoveredConversations(sidebarHasMoreKnown);
+        post({
+          type: 'conversation_delete_result',
+          remote_id: cleanId,
+          succeeded: true,
+          reason: null
+        });
+      } else {
+        // Açık kalmış menü/dialog varsa temizce kapat
+        try {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+        } catch (_) {}
+        deletedConversationIds.delete(cleanId);
+        post({
+          type: 'conversation_delete_result',
+          remote_id: cleanId,
+          succeeded: false,
+          reason: failReason
+        });
+      }
+    } catch (err) {
+      deletedConversationIds.delete(cleanId);
+      post({
+        type: 'conversation_delete_result',
+        remote_id: cleanId,
+        succeeded: false,
+        reason: 'stage=exception ' + String(err && err.message ? err.message : err)
+      });
+    } finally {
+      sidebarDeleteBusy = false;
+    }
   }
 
   function isSidebarCurrentlyOpen() {
@@ -1790,9 +2323,9 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
         const p = verifyElementActuallyScrolls(el) ? 1 : 0;
         return `${t}(p=${p},${Math.round(el.scrollTop || 0)}/${Math.round(el.scrollHeight || 0)}/${Math.round(el.clientHeight || 0)})`;
       }).join(';');
-      return `sidebar_open=${sidebarOpen} found_count=${discoveredConversations.size} raw_a_app=${rawAppLinks} route=${safeRoute} scroll_el_tag=${tag} proven=${proven} scroll=${top}/${sh}/${ch} moved=${anyMoved} show_more_found=${showMoreFound} visibilityState=${visState} network_fired=${networkFired}(${netCount}) vp=${window.innerWidth}x${window.innerHeight} scrollers=[${scSummary}]`;
+      return `sidebar_open=${sidebarOpen} found_count=${discoveredConversations.length} raw_a_app=${rawAppLinks} route=${safeRoute} scroll_el_tag=${tag} proven=${proven} scroll=${top}/${sh}/${ch} moved=${anyMoved} show_more_found=${showMoreFound} visibilityState=${visState} network_fired=${networkFired}(${netCount}) vp=${window.innerWidth}x${window.innerHeight} scrollers=[${scSummary}]`;
     } catch (_) {
-      return `sidebar_open=${sidebarOpen} found_count=${discoveredConversations.size} diag_err=1`;
+      return `sidebar_open=${sidebarOpen} found_count=${discoveredConversations.length} diag_err=1`;
     }
   }
 
@@ -1809,14 +2342,57 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
   let sidebarPagingBusy = false;
   let initialHistoryHydrated = false;
   let sidebarHasMoreKnown = true;
+  let lastSidebarScrollTop = 0;
+
+  function captureSidebarScrollTop() {
+    const scrollers = findSidebarScrollContainers();
+    let maxTop = 0;
+    for (let i = 0; i < scrollers.length; i++) {
+      const t = scrollers[i] ? (scrollers[i].scrollTop || 0) : 0;
+      if (t > maxTop) maxTop = t;
+    }
+    if (maxTop > lastSidebarScrollTop) {
+      lastSidebarScrollTop = maxTop;
+    }
+    return maxTop;
+  }
+
+  function scrollSidebarBackToTop() {
+    const scrollers = findSidebarScrollContainers();
+    for (let i = 0; i < scrollers.length; i++) {
+      if (scrollers[i]) {
+        scrollers[i].scrollTop = 0;
+        try {
+          scrollers[i].dispatchEvent(new Event('scroll', { bubbles: true }));
+        } catch (_) {}
+      }
+    }
+  }
+
+  async function forceRefreshConversationsFromTop() {
+    if (sidebarPagingBusy) {
+      await waitUntil(() => !sidebarPagingBusy, 2800, 90);
+    }
+    discoveredConversations = [];
+    lastSidebarScrollTop = 0;
+    lastConvHash = '';
+    initialHistoryHydrated = false;
+    sidebarHasMoreKnown = true;
+    await ensureSidebarOpenForScroll();
+    scrollSidebarBackToTop();
+    await sleep(140);
+    mergeVisibleIntoDiscovered(true);
+    emitDiscoveredConversations(true);
+    await hydrateInitialConversations(INITIAL_HISTORY_TARGET);
+  }
 
   function syncConversations() {
     try {
       const scroller = findSidebarScrollContainer();
-      const nearTop = !scroller || scroller.scrollTop <= 16;
+      const nearTop = !scroller || scroller.scrollTop <= 24;
       mergeVisibleIntoDiscovered(nearTop);
 
-      if (discoveredConversations.size === 0) {
+      if (discoveredConversations.length === 0) {
         ensureSideNavHydrated();
         return;
       }
@@ -1824,7 +2400,7 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
       emitDiscoveredConversations(sidebarHasMoreKnown);
 
       // İlk yüklemede en az 50 sohbet dolana kadar ana sol çekmeceyi adım adım aşağı kaydırarak hidrate et
-      if (!initialHistoryHydrated && discoveredConversations.size < INITIAL_HISTORY_TARGET && !sidebarPagingBusy) {
+      if (!initialHistoryHydrated && discoveredConversations.length < INITIAL_HISTORY_TARGET && !sidebarPagingBusy) {
         hydrateInitialConversations(INITIAL_HISTORY_TARGET);
       }
     } catch (_) {}
@@ -1848,8 +2424,8 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
 
       let stagnantRounds = 0;
       let trulyExhausted = false;
-      for (let round = 0; round < 28 && discoveredConversations.size < minTarget && stagnantRounds < 4; round++) {
-        const prevSize = discoveredConversations.size;
+      for (let round = 0; round < 28 && discoveredConversations.length < minTarget && stagnantRounds < 4; round++) {
+        const prevSize = discoveredConversations.length;
         const scrollersBefore = findSidebarScrollContainers();
         const prevMaxH = getMaxSidebarScrollHeight(scrollersBefore);
 
@@ -1862,7 +2438,7 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
 
         const progressed = await waitUntil(() => {
           mergeVisibleIntoDiscovered(false);
-          if (discoveredConversations.size > prevSize) return true;
+          if (discoveredConversations.length > prevSize) return true;
           const curMaxH = getMaxSidebarScrollHeight(findSidebarScrollContainers());
           return curMaxH > prevMaxH + 20;
         }, 1250, 140);
@@ -1871,7 +2447,7 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
         const curScrollers = findSidebarScrollContainers();
         const grew =
           progressed &&
-          (discoveredConversations.size > prevSize || getMaxSidebarScrollHeight(curScrollers) > prevMaxH + 20);
+          (discoveredConversations.length > prevSize || getMaxSidebarScrollHeight(curScrollers) > prevMaxH + 20);
         if (grew) {
           stagnantRounds = 0;
           emitDiscoveredConversations(true);
@@ -1882,16 +2458,22 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
         }
       }
 
-      if (discoveredConversations.size < minTarget && stagnantRounds >= 4) {
+      if (discoveredConversations.length < minTarget && stagnantRounds >= 4) {
         trulyExhausted = isSidebarAtBottom(findSidebarScrollContainers()) && !hasSidebarLoadingSpinner();
       }
 
       initialHistoryHydrated = true;
-      // 50 hedefine ulaşıldıysa kaldığımız alt konumda bırak ki kullanıcı aşağı kaydırınca
-      // scrollTop=0'a dönmeden anında 50 -> 75 -> 100+ devam edebilsin!
-      sidebarHasMoreKnown = discoveredConversations.size >= minTarget || !trulyExhausted;
+      captureSidebarScrollTop();
+      sidebarHasMoreKnown = discoveredConversations.length >= minTarget || !trulyExhausted;
 
-      if (discoveredConversations.size > 0) {
+      // Hidrasyon bittiğinde sol çekmeceyi en üste geri al ve canlı üst sırayı (`rect.top`)
+      // tek yetkili kaynak olarak son kez kilitle; derin chunk'lar altta korunur ve sonraki
+      // `loadMoreConversations` kaldığı `lastSidebarScrollTop` konumundan anında devam eder.
+      scrollSidebarBackToTop();
+      await sleep(120);
+      mergeVisibleIntoDiscovered(true);
+
+      if (discoveredConversations.length > 0) {
         lastConvHash = '';
         emitDiscoveredConversations(sidebarHasMoreKnown);
       }
@@ -1926,20 +2508,37 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
         ? performance.getEntriesByType('resource').length
         : 0;
       const netBefore = bridgeNetActivityCount;
-      const beforeCount = discoveredConversations.size;
+      const beforeCount = discoveredConversations.length;
       let addedTotal = 0;
       let stagnantAtBottom = 0;
       let anyMoved = false;
       let showMoreFound = false;
 
+      // Üste dönülmüşse önceki sayfalama derinliğine anında atla ki chunk-by-chunk akışı beklemesin
+      if (lastSidebarScrollTop > 40) {
+        const resumeScrollers = findSidebarScrollContainers();
+        for (let i = 0; i < resumeScrollers.length; i++) {
+          const sc = resumeScrollers[i];
+          if (!sc || sc.scrollHeight <= sc.clientHeight + 8) continue;
+          const targetTop = Math.min(sc.scrollHeight - sc.clientHeight, lastSidebarScrollTop);
+          if (targetTop > sc.scrollTop + 8) {
+            sc.scrollTop = targetTop;
+            dispatchRealScrollEvents(sc);
+            anyMoved = true;
+          }
+        }
+        await sleep(85);
+        mergeVisibleIntoDiscovered(false);
+      }
+
       if (clickSidebarShowMore()) showMoreFound = true;
       // 2. Kaldığımız yerden kademeli olarak gerçek en dibe in (asla scrollTop=0'a sıfırlama!)
       if (await driveSidebarToTrueBottom()) anyMoved = true;
-      addedTotal = discoveredConversations.size - beforeCount;
+      addedTotal = discoveredConversations.length - beforeCount;
 
       // 3. Gerçek en dipte en az 4 ardışık bekleme/dürtme denemesi (~4+ sn) yapmadan has_more=false dönme
       for (let attempt = 0; attempt < 14 && addedTotal < 24 && stagnantAtBottom < 4; attempt++) {
-        const stepBefore = discoveredConversations.size;
+        const stepBefore = discoveredConversations.length;
         const prevMaxH = getMaxSidebarScrollHeight(findSidebarScrollContainers());
         const netBeforeStep = getNetworkActivityCountSince(perfBefore, netBefore);
 
@@ -1955,27 +2554,27 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
 
         const progressed = await waitUntil(() => {
           mergeVisibleIntoDiscovered(false);
-          if (discoveredConversations.size > stepBefore) return true;
+          if (discoveredConversations.length > stepBefore) return true;
           const curMaxH = getMaxSidebarScrollHeight(findSidebarScrollContainers());
           return curMaxH > prevMaxH + 20;
         }, 1050, 140);
 
         mergeVisibleIntoDiscovered(false);
         const curScrollers = findSidebarScrollContainers();
-        const nowAdded = discoveredConversations.size - beforeCount;
+        const nowAdded = discoveredConversations.length - beforeCount;
         const heightGrew = getMaxSidebarScrollHeight(curScrollers) > prevMaxH + 20;
         const stepNetDelta = getNetworkActivityCountSince(perfBefore, netBefore) - netBeforeStep;
 
-        if (progressed && (discoveredConversations.size > stepBefore || heightGrew)) {
+        if (progressed && (discoveredConversations.length > stepBefore || heightGrew)) {
           addedTotal = nowAdded;
           stagnantAtBottom = 0;
         } else if (stepNetDelta > 0) {
           // Ağ isteği yeni ateşlendi -> yanıtın DOM'a düşmesi için ek süre ver
           await waitUntil(() => {
             mergeVisibleIntoDiscovered(false);
-            return discoveredConversations.size > stepBefore;
+            return discoveredConversations.length > stepBefore;
           }, 900, 120);
-          addedTotal = discoveredConversations.size - beforeCount;
+          addedTotal = discoveredConversations.length - beforeCount;
           if (addedTotal > nowAdded) {
             stagnantAtBottom = 0;
           } else if (isSidebarAtBottom(curScrollers) && !hasSidebarLoadingSpinner()) {
@@ -1985,7 +2584,7 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
           stagnantAtBottom++;
         } else {
           if (await driveSidebarToTrueBottom()) anyMoved = true;
-          addedTotal = discoveredConversations.size - beforeCount;
+          addedTotal = discoveredConversations.length - beforeCount;
           if (addedTotal > nowAdded) {
             stagnantAtBottom = 0;
           } else {
@@ -1994,6 +2593,7 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
         }
       }
 
+      captureSidebarScrollTop();
       const items = getOrderedDiscoveredConversations();
       const totalNetCount = getNetworkActivityCountSince(perfBefore, netBefore);
       const confirmedExhausted =
@@ -3602,17 +4202,21 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
           remote_id: finalBind.remoteId,
           remote_title: finalBind.remoteTitle
         });
+        if (finalBind.remoteId) {
+          promoteDiscoveredConversationToTop(finalBind.remoteId, finalBind.remoteTitle);
+        }
         // Gemini'nin yeni sohbete otomatik başlık atamasını yakalamak için art arda eşitle
         [450, 1500, 3200].forEach((delay) => {
           setTimeout(() => {
-            syncConversations();
             const rid = currentRemoteIdFromUrl() || finalBind.remoteId;
             if (rid) {
               const title = findSidebarTitleForRemoteId(rid);
+              promoteDiscoveredConversationToTop(rid, title || finalBind.remoteTitle);
               if (title) {
                 post({ type: 'conversation_bound', turn_id: turnId, remote_id: rid, title });
               }
             }
+            syncConversations();
           }, delay);
         });
         return;
@@ -3921,17 +4525,17 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
   const startBackgroundHydrationWatcher = () => {
     [700, 2000, 4500].forEach((ms) => {
       setTimeout(() => {
-        if (modelOpBusy || sidebarPagingBusy || activeStreamTurnId !== 0) return;
+        if (modelOpBusy || sidebarPagingBusy || sidebarDeleteBusy || activeStreamTurnId !== 0) return;
         syncAll(!modelsHydrated);
       }, ms);
     });
     if (document.body) {
       const obs = new MutationObserver(() => {
-        // Aktif akış, sohbet yükleme veya sayfalama sırasında arka plan taramasını uyandırıp CPU harcama
-        if (modelOpBusy || sidebarPagingBusy || activeStreamTurnId !== 0 || loadWatchTimer !== null) {
+        // Aktif akış, sohbet yükleme, silme veya sayfalama sırasında arka plan taramasını uyandırıp CPU harcama
+        if (modelOpBusy || sidebarPagingBusy || sidebarDeleteBusy || activeStreamTurnId !== 0 || loadWatchTimer !== null) {
           return;
         }
-        const fullyHydrated = modelsHydrated && discoveredConversations.size > 0 && !!lastProfileHash;
+        const fullyHydrated = modelsHydrated && discoveredConversations.length > 0 && !!lastProfileHash;
         const minCooldown = fullyHydrated ? 4000 : 1200;
         const debounceDelay = fullyHydrated ? 1800 : 900;
         const elapsed = Date.now() - lastBgSyncMs;
@@ -3939,7 +4543,7 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
         if (bgDebounce) clearTimeout(bgDebounce);
         bgDebounce = setTimeout(() => {
           bgDebounce = null;
-          if (modelOpBusy || sidebarPagingBusy || activeStreamTurnId !== 0 || loadWatchTimer !== null) {
+          if (modelOpBusy || sidebarPagingBusy || sidebarDeleteBusy || activeStreamTurnId !== 0 || loadWatchTimer !== null) {
             return;
           }
           lastBgSyncMs = Date.now();
@@ -3955,12 +4559,16 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     stopGeneration,
     syncConversations,
     loadMoreConversations,
+    deleteConversation,
     refreshModels: refreshModelsNow,
     syncAll: () => {
-      initialHistoryHydrated = false;
-      sidebarHasMoreKnown = true;
-      lastConvHash = '';
-      syncAll(true);
+      const authed = isUserSignedIn();
+      reportAuthState(authed, location.hostname.includes('accounts.google.'));
+      if (authed) {
+        syncUserProfile(true);
+        syncLiveModels(true);
+        forceRefreshConversationsFromTop();
+      }
     },
     selectConversation,
     observeLoadedConversation: (reqId, rid) => observeLoadedConversation(reqId, rid, '', false),
@@ -4586,6 +5194,26 @@ mod win_impl {
                     self.execute_js(&format!(
                         "window.__geminiDesktop && window.__geminiDesktop.loadMoreConversations({request_id});"
                     ));
+                }
+                BridgeCommand::DeleteConversation { remote_id } => {
+                    if self
+                        .active_load_target
+                        .as_ref()
+                        .map(|(_, rid)| rid == &remote_id)
+                        .unwrap_or(false)
+                    {
+                        self.active_load_target = None;
+                    }
+                    if let Some(ctrl) = &self.controller {
+                        unsafe {
+                            let _ = ctrl.SetIsVisible(true);
+                        }
+                    }
+                    if let Ok(json_id) = serde_json::to_string(&remote_id) {
+                        self.execute_js(&format!(
+                            "window.__geminiDesktop && window.__geminiDesktop.deleteConversation({json_id});"
+                        ));
+                    }
                 }
                 BridgeCommand::RefreshModels => {
                     let cur_uri = self.current_source_uri();
@@ -5464,6 +6092,24 @@ mod win_impl {
                     reason: scrub(&reason),
                 });
             }
+            IncomingWebMessage::ConversationDeleteResult {
+                remote_id,
+                succeeded,
+                reason,
+            } => {
+                let safe_reason = reason.map(|r| scrub(&r));
+                if !succeeded {
+                    tracing::warn!(
+                        "WebView2 sohbet silme başarısız oldu: {}",
+                        safe_reason.as_deref().unwrap_or("unknown")
+                    );
+                }
+                state.borrow().emit(BridgeEvent::ConversationDeleteResult {
+                    remote_id,
+                    succeeded,
+                    reason: safe_reason,
+                });
+            }
             IncomingWebMessage::Profile {
                 name,
                 avatar_url,
@@ -5815,6 +6461,12 @@ mod tests {
         assert!(GEMINI_BRIDGE_JS.contains("nudgeSidebarBottom"));
         assert!(GEMINI_BRIDGE_JS.contains("hasSidebarLoadingSpinner"));
         assert!(GEMINI_BRIDGE_JS.contains("discoveredConversations"));
+        assert!(GEMINI_BRIDGE_JS.contains("deletedConversationIds"));
+        assert!(GEMINI_BRIDGE_JS.contains("async function deleteConversation("));
+        assert!(GEMINI_BRIDGE_JS.contains("findConfirmDeleteButtonInDialogs"));
+        assert!(GEMINI_BRIDGE_JS.contains("conversation_delete_result"));
+        assert!(GEMINI_BRIDGE_JS.contains("sortSidebarElementsTopToBottom"));
+        assert!(GEMINI_BRIDGE_JS.contains("promoteDiscoveredConversationToTop"));
         assert!(GEMINI_BRIDGE_JS.contains("findSingleConversationRow"));
         assert!(GEMINI_BRIDGE_JS.contains("parseConversationIdFromHref"));
         assert!(GEMINI_BRIDGE_JS.contains("openModelMenuSafely"));

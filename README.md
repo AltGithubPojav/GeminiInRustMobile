@@ -1,63 +1,39 @@
-# ✨ GeminiInRust
+# `gemini-desktop`
 
-<img width="2688" height="1512" alt="GeminiInRust" src="https://github.com/user-attachments/assets/cdc5d322-b5bd-4a33-ab29-74aa6e942ed7" />
+Ultra-lightweight, native Windows desktop client for **Google Gemini** (`gemini.google.com`) built in **Rust** with a **Hybrid Native UI + Headless WebView2** architecture.
 
-A fast, lightweight, privacy-focused **Google Gemini** desktop client for Windows, built with **Rust** and **WebView2**.
+## Architecture
 
-[![Release](https://img.shields.io/github/v/release/MICA-IR/GeminiInRust?style=flat-square)](https://github.com/MICA-IR/GeminiInRust/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square)](https://github.com/MICA-IR/GeminiInRust/releases)
-[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scan_Report-394EFF?style=flat-square&logo=virustotal&logoColor=white)](https://www.virustotal.com/gui/file/cbbd4d4d60efa832722852456d41e7c40fa586c9d9968e22eef695715ff8a578)
+- **Native GPU Frontend (`eframe` / `egui` + `wgpu`)**: Renders the entire interface natively at up to 144Hz+—Material Design 3 dark/light themes, crisp Windows system typography, collapsible sidebar, streaming markdown/code renderer, multi-photo composer, and native zoomable Lightbox.
+- **Headless / Bridged `WebView2` Backend (`src/backend/webview_bridge.rs`)**: Runs on a dedicated Windows STA thread inside an isolated `%LOCALAPPDATA%\gemini-desktop\webview2` profile. Stays hidden (`SW_HIDE`, `SetIsVisible(false)`) during normal use, opens only when Google sign-in is required/requested, syncs cookies in memory only, and shuts down cleanly with a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so zero orphan `msedgewebview2.exe` processes remain.
+- **GPU-Accelerated `LumaVeil` (`src/ui/luma_veil.rs`)**: Custom WGSL fragment shader rendering flowing Gemini iridescent aurora waves on the composer halo, header ribbon, and thinking pill—strictly sleeping to **0 FPS / ~0% GPU** when idle.
+- **Resilient Multi-Photo Engine (`src/backend/media_loader.rs` + `src/state/attachment.rs`)**: Supports multi-file picker, `Ctrl+V` clipboard paste, and drag-and-drop. Each photo runs in an isolated state machine (`Queued -> Loading -> Ready | Failed`) with primary WebView2 fetch, automated native Rust HTTP fallback (`reqwest` + Windows SChannel TLS), exponential backoff auto-retry (up to 3 attempts), manual one-click Retry, deterministic zero-overlap grid layouts, and a native Lightbox.
 
----
+## Isolated Storage & Privacy
 
-## 🔒 Why GeminiInRust?
+All runtime data is strictly isolated under `%LOCALAPPDATA%\gemini-desktop\`:
 
-Most desktop AI wrappers ship a bloated Electron bundle that eats hundreds of megabytes of RAM and leaves unencrypted session files on disk. **GeminiInRust** is engineered from the ground up in Rust for minimal overhead and strict privacy:
+- `webview2\` — Isolated WebView2 user data folder
+- `cache\media\` — Hashed media cache (URLs/query parameters never used as filenames)
+- `config\settings.json` — UI & LumaVeil preferences
+- `history\conversations.json` — Local conversation index cache
+- `logs\` — Optional scrubbed diagnostics (`GEMINI_DESKTOP_DEBUG=1`), sanitized via `src/utils/privacy.rs`
 
-- **DPAPI-Encrypted Local Storage:** Chat history (`conversations.bin`) is encrypted at rest using Windows DPAPI tied to your local user account.
-- **RAM-Only Cookie Vault:** Session cookies live strictly in memory and are wiped with `zeroize` on exit.
-- **Zero Disk Trace Mode:** Optional mode to prevent local history and cache writes.
-- **Capture Protection:** Uses `WDA_EXCLUDEFROMCAPTURE` to shield your chats from unwanted screen capture.
-- **Hardened WebView2:** Strict TLS 1.2+ HTTPS enforcement, IPC origin validation, and stripped browser telemetry.
+## Build & Run
 
-## 📊 Memory Footprint (Official vs. Unofficial)
-
-Task Manager comparison running side-by-side under the same workload:
-
-### 🔴 Official Gemini Desktop Client (`Gemini.exe`)
-*Uses ~650 MB RAM and 5.3% CPU:*
-
-<img width="1071" height="50" alt="Official Gemini Client Task Manager" src="https://github.com/user-attachments/assets/58123e5c-7f30-4ccd-a532-491a62d59a55" />
-
-### 🟢 My Unofficial Gemini Client — GeminiInRust (`gemini-desktop.exe`)
-*Uses ~335 MB RAM and 0% CPU (~48% less memory):*
-
-<img width="1092" height="33" alt="GeminiInRust Unofficial Client Task Manager" src="https://github.com/user-attachments/assets/bf7d3a9d-35a0-4280-be93-3ddefc33d1d3" />
-
-## ⚡ Key Features
-
-- **Global Hotkey (`Alt+Space`):** Summon or hide Gemini from anywhere on Windows and jump straight into the composer. Includes automatic conflict detection and protection against Windows reserved shortcuts.
-- **Multi-Language Support:** Instant live switching between **English**, **Turkish (Türkçe)**, and **Russian (Русский)** with automatic Windows locale detection.
-- **System Tray Integration:** Stays quietly in the background with quick tray controls.
-- **Lightweight Native UI:** Fast startup, low memory footprint, and zero Electron bloat.
-
-## 📥 Download & Run
-
-1. Go to the [**Releases**](https://github.com/MICA-IR/GeminiInRust/releases) page.
-2. Download `gemini-desktop-windows-x64.zip` (verify with `SHA256SUMS.txt` or inspect the [VirusTotal Scan Report](https://www.virustotal.com/gui/file/dd25b9dd58c9c09dab1bfae202e0ec056f01bc69664b364bde2adae71815ee04)).
-3. Extract the archive and run `gemini-desktop.exe`.
-
-> **Requirement:** Windows 10/11 (64-bit) with [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (pre-installed on most modern Windows systems).
-
-## 🛠️ Build from Source
-
-```bash
-git clone https://github.com/MICA-IR/GeminiInRust.git
-cd GeminiInRust
+```powershell
+cargo check --all-targets
+cargo clippy --all-targets -- -D warnings
+cargo test
 cargo build --release
+.\target\release\gemini-desktop.exe
 ```
 
----
+## Keyboard Shortcuts
 
-*Built with assistance from Google Gemini & Antigravity.*
+- `Enter` / `Ctrl+Enter` — Send message (`Shift+Enter` for newline)
+- `Ctrl+V` — Paste text or clipboard photo directly into the composer
+- `Ctrl+B` — Collapse / expand conversation sidebar
+- `Ctrl+N` — Start a new chat
+- `Ctrl+,` — Open Settings
+- `Esc` / `←` / `→` — Close or navigate inside the native Lightbox

@@ -39,7 +39,11 @@ use crate::utils::i18n::{
     fmt_webview_unavailable_prompt, hotkey_active_status, hotkey_conflict_message,
     hotkey_reserved_message, t, Lang, LanguagePreference, TextKey,
 };
-use crate::utils::perf::{FrameActivity, FrameGovernor, RepaintMode, SpringValue, ViewTransition};
+use crate::utils::perf::{
+    BubbleSpringField, ChatTransitionChoreography, DeceleratingAutoScroll, FrameActivity,
+    FrameGovernor, HeaderTitleTransition, PendingViewSwitch, RepaintMode, SpringValue,
+    WelcomeToChatTransition, AUTO_SCROLL_STAGE_DELAY_SECS,
+};
 use crate::utils::privacy::{is_safe_external_url, sanitize_filename, scrub};
 use crate::utils::tray::{
     is_main_window_hidden_or_minimized, is_main_window_visible_and_focused,
@@ -165,9 +169,18 @@ pub struct GeminiDesktopApp {
     luma_veil: LumaVeilController,
     welcome_glow: WelcomeGlowController,
     welcome_composer_center_y: f32,
-    view_transition: ViewTransition,
+    last_welcome_composer_top_y: f32,
+    last_welcome_composer_height: f32,
+    last_welcome_heading_center_y: f32,
+    welcome_to_chat: WelcomeToChatTransition,
+    choreography: ChatTransitionChoreography,
+    auto_scroll: DeceleratingAutoScroll,
+    bubble_springs: BubbleSpringField,
+    header_title: HeaderTitleTransition,
     sidebar_spring: SpringValue,
-    composer_focused_or_hovered: bool,
+    composer_focused: bool,
+    composer_hovered: bool,
+    composer_last_typed_at: Option<Instant>,
     frame_governor: FrameGovernor,
 
     // Modern sekmeli Ayarlar modalı, gizlilik koruması & bildirimler
@@ -314,9 +327,18 @@ impl GeminiDesktopApp {
             luma_veil: LumaVeilController::new(),
             welcome_glow: WelcomeGlowController::new(),
             welcome_composer_center_y: 0.54,
-            view_transition: ViewTransition::settled(),
+            last_welcome_composer_top_y: 0.0,
+            last_welcome_composer_height: 108.0,
+            last_welcome_heading_center_y: 0.0,
+            welcome_to_chat: WelcomeToChatTransition::settled(),
+            choreography: ChatTransitionChoreography::settled(),
+            auto_scroll: DeceleratingAutoScroll::idle(),
+            bubble_springs: BubbleSpringField::new(),
+            header_title: HeaderTitleTransition::new(),
             sidebar_spring,
-            composer_focused_or_hovered: false,
+            composer_focused: false,
+            composer_hovered: false,
+            composer_last_typed_at: None,
             frame_governor: FrameGovernor::new(),
             show_settings: false,
             settings_tab: SettingsTab::Account,
@@ -378,10 +400,7 @@ impl GeminiDesktopApp {
                     restore_and_focus_main_window();
                 }
                 TrayAction::NewChat => {
-                    self.chat.create_new_conversation();
-                    self.welcome_glow.restart();
-                    self.view_transition.restart();
-                    self.bridge.send(BridgeCommand::NewChat);
+                    self.request_new_chat();
                     self.show_settings = false;
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -710,6 +729,113 @@ impl GeminiDesktopApp {
         }
     }
 
+    fn is_currently_welcome_view(&self) -> bool {
+        let active_conv = self.chat.active_conversation();
+        active_conv.messages.is_empty()
+            && !active_conv.should_show_history_loading()
+            && active_conv.load_error.is_none()
+            && active_conv.summary.remote_id.is_none()
+    }
+
+    fn request_new_chat(&mut self) {
+        self.last_chat_nav_at = Some(Instant::now());
+        self.pending_auth_loss = None;
+        self.welcome_to_chat.cancel();
+        self.auto_scroll.cancel();
+
+        if self.is_currently_welcome_view() {
+            self.commit_new_chat();
+        } else if let Some(PendingViewSwitch::NewChat) = self
+            .choreography
+            .begin_exit_to(PendingViewSwitch::NewChat, self.settings.reduce_motion)
+        {
+            self.commit_new_chat();
+        }
+    }
+
+    fn commit_new_chat(&mut self) {
+        self.welcome_to_chat.cancel();
+        self.auto_scroll.cancel();
+        self.bubble_springs.clear();
+        self.chat.create_new_conversation();
+        self.welcome_glow.restart();
+        self.choreography
+            .begin_simple_fade_in(0.22, self.settings.reduce_motion);
+        self.bridge.send(BridgeCommand::NewChat);
+    }
+
+    fn request_select_conversation(&mut self, id: String) {
+        if self.chat.active_conversation_id == id && !self.choreography.is_exiting() {
+            return;
+        }
+        self.last_chat_nav_at = Some(Instant::now());
+        self.pending_auth_loss = None;
+
+        if self.is_currently_welcome_view() {
+            // Ana başlangıç ekranından mevcut sohbete tıklayınca WelcomeToChatTransition'ı tetikle:
+            // başlık -10px yukarı fade-out, WelcomeGlow yumuşak sönme, composer ortadan alta kayış.
+            if self.last_welcome_composer_top_y > 1.0 && !self.settings.reduce_motion {
+                self.welcome_to_chat.start(
+                    self.last_welcome_composer_top_y,
+                    self.last_welcome_heading_center_y,
+                    false,
+                );
+                self.commit_select_conversation(&id, 0.085);
+            } else {
+                self.commit_select_conversation(&id, 0.0);
+            }
+        } else {
+            // Sohbet A -> Sohbet B: Aşama 1 hızlı (~80 ms) çıkış sonrası hedefe geçip Aşama 2+3 başlat.
+            self.welcome_to_chat.cancel();
+            self.auto_scroll.cancel();
+            if let Some(PendingViewSwitch::Conversation(target_id)) = self
+                .choreography
+                .begin_exit_to(PendingViewSwitch::Conversation(id), self.settings.reduce_motion)
+            {
+                self.commit_select_conversation(&target_id, 0.0);
+            }
+        }
+    }
+
+    fn commit_select_conversation(&mut self, id: &str, reveal_lead_delay: f32) {
+        if let Some((request_id, remote_id)) = self.chat.begin_select_conversation(id) {
+            self.bridge.send(BridgeCommand::SelectConversation {
+                request_id,
+                remote_id,
+                force_navigate: false,
+            });
+        }
+        self.prune_and_restore_textures();
+
+        let (has_messages, title) = {
+            let conv = self.chat.active_conversation();
+            (!conv.messages.is_empty(), conv.summary.title.clone())
+        };
+        self.header_title
+            .update_title(&title, self.settings.reduce_motion);
+
+        if has_messages {
+            // Aşama 2: Kademeli mesaj girişi (staggered reveal)
+            self.choreography
+                .begin_staggered_reveal(reveal_lead_delay, self.settings.reduce_motion);
+            // Aşama 3: Aşama 2 başladıktan ~115 ms sonra frenleyerek yavaşlayan otomatik scroll
+            if !self.settings.reduce_motion {
+                self.chat.scroll_to_bottom_requested = false;
+                self.auto_scroll.arm(
+                    reveal_lead_delay + AUTO_SCROLL_STAGE_DELAY_SECS,
+                    false,
+                );
+            } else {
+                self.auto_scroll.cancel();
+                self.chat.scroll_to_bottom_requested = true;
+            }
+        } else {
+            self.auto_scroll.cancel();
+            self.choreography
+                .begin_simple_fade_in(0.18, self.settings.reduce_motion);
+        }
+    }
+
     fn submit_prompt(&mut self, override_prompt: Option<String>) {
         let prompt = match override_prompt {
             Some(p) => p,
@@ -756,8 +882,42 @@ impl GeminiDesktopApp {
         }
 
         let started = self.chat.begin_user_turn(trimmed.clone(), send_ids);
+        self.auto_scroll.cancel();
+        // Yeni kullanıcı mesajı + Gemini yanıt balonu için underdamped ~3–5 px overshoot ve
+        // hemen üstteki son görünür balonlara azalan şiddette yukarı yay zincir tepkisi başlat.
+        self.bubble_springs
+            .reset_for_conversation(&self.chat.active_conversation_id);
+        let preceding_refs: Vec<&str> = started
+            .preceding_msg_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        self.bubble_springs.trigger_new_message(
+            &started.user_msg_id,
+            &preceding_refs,
+            self.settings.reduce_motion,
+        );
+        self.bubble_springs.trigger_new_message(
+            &started.assistant_msg_id,
+            &[],
+            self.settings.reduce_motion,
+        );
+
         if started.is_new_chat {
-            self.view_transition.restart();
+            let title = self.chat.active_conversation().summary.title.clone();
+            self.header_title
+                .update_title(&title, self.settings.reduce_motion);
+            if self.last_welcome_composer_top_y > 1.0 && !self.settings.reduce_motion {
+                self.welcome_to_chat.start(
+                    self.last_welcome_composer_top_y,
+                    self.last_welcome_heading_center_y,
+                    false,
+                );
+                self.choreography.begin_staggered_reveal(0.075, false);
+            } else {
+                self.choreography
+                    .begin_staggered_reveal(0.0, self.settings.reduce_motion);
+            }
         }
 
         match &self.bridge_status {
@@ -959,7 +1119,15 @@ impl GeminiDesktopApp {
                             self.attach_incoming_images(&msg_id, urls);
                         }
                         if outcome.had_loading_screen {
-                            self.view_transition.restart();
+                            let title = self.chat.active_conversation().summary.title.clone();
+                            self.header_title
+                                .update_title(&title, self.settings.reduce_motion);
+                            self.choreography
+                                .begin_staggered_reveal(0.0, self.settings.reduce_motion);
+                            if !self.settings.reduce_motion {
+                                self.chat.scroll_to_bottom_requested = false;
+                                self.auto_scroll.arm(AUTO_SCROLL_STAGE_DELAY_SECS, false);
+                            }
                         }
                         if outcome.content_changed || outcome.had_loading_screen {
                             self.save_history();
@@ -980,6 +1148,32 @@ impl GeminiDesktopApp {
                             remote_id: rid,
                             force_navigate,
                         });
+                    }
+                }
+                BridgeEvent::ConversationDeleteResult {
+                    remote_id,
+                    succeeded,
+                    reason,
+                } => {
+                    if succeeded {
+                        self.chat.confirm_remote_deleted(&remote_id);
+                        self.save_history();
+                    } else {
+                        self.chat.revert_delete_tombstone(&remote_id);
+                        let detail = reason.as_deref().unwrap_or("DOM");
+                        let msg = match self.lang {
+                            Lang::Tr => {
+                                format!("Sohbet Gemini sunucusundan silinemedi ({detail})")
+                            }
+                            Lang::En => {
+                                format!("Could not delete chat from Gemini ({detail})")
+                            }
+                            Lang::Ru => {
+                                format!("Не удалось удалить чат в Gemini ({detail})")
+                            }
+                        };
+                        self.show_toast(msg, true);
+                        self.bridge.send(BridgeCommand::SyncAll);
                     }
                 }
                 BridgeEvent::ProfileSynced(profile) => {
@@ -1149,6 +1343,10 @@ impl GeminiDesktopApp {
                     // diskteki şifreli geçmiş, medya önbelleği ve hata günlükleri temizlenir.
                     self.pending_auth_loss = None;
                     self.last_chat_nav_at = None;
+                    self.choreography.cancel();
+                    self.auto_scroll.cancel();
+                    self.bubble_springs.clear();
+                    self.welcome_to_chat.cancel();
                     self.bridge_status = BridgeStatus::AuthRequired;
                     self.cookie_vault.clear();
                     self.chat.clear_all_conversations();
@@ -1279,10 +1477,7 @@ impl GeminiDesktopApp {
             self.toggle_sidebar();
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
-            self.chat.create_new_conversation();
-            self.welcome_glow.restart();
-            self.view_transition.restart();
-            self.bridge.send(BridgeCommand::NewChat);
+            self.request_new_chat();
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
             self.show_settings = !self.show_settings;
@@ -1348,11 +1543,53 @@ impl GeminiDesktopApp {
                         );
                     } else if !is_welcome_view {
                         let title = self.chat.active_conversation().summary.title.clone();
-                        ui.label(self.typo.text(
-                            TextRole::BodyMedium,
-                            title,
-                            self.colors.on_surface_variant,
-                        ));
+                        self.header_title
+                            .update_title(&title, self.settings.reduce_motion);
+                        let max_title_w = (ui.available_width() - 96.0).clamp(120.0, 520.0);
+                        let (title_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(max_title_w, 24.0),
+                            Sense::hover(),
+                        );
+                        let clipped = ui.painter().with_clip_rect(title_rect.expand2(Vec2::new(0.0, 6.0)));
+                        let font_id = self.typo.font_id(TextRole::BodyMedium);
+                        let base_col = self.colors.on_surface_variant;
+
+                        if let Some((old_text, old_alpha, old_dy)) =
+                            self.header_title.outgoing_state()
+                        {
+                            if old_alpha > 0.01 {
+                                let col = Color32::from_rgba_unmultiplied(
+                                    base_col.r(),
+                                    base_col.g(),
+                                    base_col.b(),
+                                    (base_col.a() as f32 * old_alpha).round() as u8,
+                                );
+                                clipped.text(
+                                    pos2(title_rect.left(), title_rect.center().y + old_dy),
+                                    Align2::LEFT_CENTER,
+                                    old_text,
+                                    font_id.clone(),
+                                    col,
+                                );
+                            }
+                        }
+
+                        let (in_alpha, in_dy) = self.header_title.incoming_state();
+                        if in_alpha > 0.01 {
+                            let col = Color32::from_rgba_unmultiplied(
+                                base_col.r(),
+                                base_col.g(),
+                                base_col.b(),
+                                (base_col.a() as f32 * in_alpha).round() as u8,
+                            );
+                            clipped.text(
+                                pos2(title_rect.left(), title_rect.center().y + in_dy),
+                                Align2::LEFT_CENTER,
+                                title,
+                                font_id,
+                                col,
+                            );
+                        }
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1367,10 +1604,7 @@ impl GeminiDesktopApp {
                         )
                         .clicked()
                         {
-                            self.chat.create_new_conversation();
-                            self.welcome_glow.restart();
-                            self.view_transition.restart();
-                            self.bridge.send(BridgeCommand::NewChat);
+                            self.request_new_chat();
                         }
 
                         if self.settings.show_perf_badge {
@@ -2957,12 +3191,23 @@ impl eframe::App for GeminiDesktopApp {
             && active_conv.load_error.is_none()
             && active_conv.summary.remote_id.is_none();
         let is_generating = self.chat.is_generating();
+        let is_thinking = self.chat.is_thinking();
         let col_max_w = self.settings.chat_column_width.max_px();
 
-        let luma_animating = self.luma_veil.step(
+        let composer_recently_typed = self
+            .composer_last_typed_at
+            .map(|t| t.elapsed() < Duration::from_millis(1600))
+            .unwrap_or(false);
+        let composer_active_interaction =
+            self.composer_hovered || (self.composer_focused && composer_recently_typed);
+        let composer_focused_resting = self.composer_focused && !composer_active_interaction;
+
+        let luma_animating = self.luma_veil.step_with_activity(
             dt,
             is_generating,
-            self.composer_focused_or_hovered,
+            is_thinking,
+            composer_active_interaction,
+            composer_focused_resting,
             self.settings.luma_veil_intensity,
             self.settings.reduce_motion,
         );
@@ -2980,7 +3225,37 @@ impl eframe::App for GeminiDesktopApp {
             || self
                 .sidebar_ui
                 .step_animations(dt, self.settings.reduce_motion);
-        if self.view_transition.step(dt, self.settings.reduce_motion) {
+        if self
+            .welcome_to_chat
+            .step(dt, self.settings.reduce_motion)
+        {
+            springs_animating = true;
+        }
+        if self
+            .header_title
+            .step(dt, self.settings.reduce_motion)
+        {
+            springs_animating = true;
+        }
+        let (choreo_animating, completed_exit_switch) =
+            self.choreography.step(dt, self.settings.reduce_motion);
+        if choreo_animating {
+            springs_animating = true;
+        }
+        if let Some(pending_switch) = completed_exit_switch {
+            match pending_switch {
+                PendingViewSwitch::Conversation(target_id) => {
+                    self.commit_select_conversation(&target_id, 0.0);
+                }
+                PendingViewSwitch::NewChat => {
+                    self.commit_new_chat();
+                }
+            }
+            springs_animating = true;
+        }
+        let (auto_scroll_animating, snapped_auto_scroll_y) =
+            self.auto_scroll.step(dt, self.settings.reduce_motion);
+        if auto_scroll_animating {
             springs_animating = true;
         }
         if self.chat.step_message_animations(
@@ -2995,8 +3270,10 @@ impl eframe::App for GeminiDesktopApp {
                 springs_animating = true;
             }
         }
-        let transition_opacity = self.view_transition.opacity();
-        let transition_slide_y = self.view_transition.slide_up_px();
+        // Çıkış tamamlandıysa güncel görünüm modunu yeniden değerlendir
+        let is_welcome_view = self.is_currently_welcome_view();
+        let welcome_opacity = self.choreography.container_opacity();
+        let welcome_slide_y = self.choreography.simple_slide_y_px();
 
         // 1. Sol Menü (Sidebar)
         let sidebar_width = self.sidebar_spring.value;
@@ -3041,7 +3318,8 @@ impl eframe::App for GeminiDesktopApp {
             .show(ui, |ui| {
                 let main_rect = ui.max_rect();
 
-                if is_welcome_view {
+                // Karşılama mavi arka planı hem açıkken hem sohbete geçerken yumuşakça fade-out olur
+                if is_welcome_view || self.welcome_glow.is_visible_or_fading() {
                     self.welcome_glow.paint(
                         ui,
                         main_rect,
@@ -3062,20 +3340,21 @@ impl eframe::App for GeminiDesktopApp {
                     egui::CentralPanel::default()
                         .frame(Frame::NONE)
                         .show(ui, |ui| {
-                            if transition_opacity < 0.999 {
-                                ui.multiply_opacity(transition_opacity);
+                            if welcome_opacity < 0.999 {
+                                ui.multiply_opacity(welcome_opacity);
                             }
                             let avail_h = ui.available_height();
                             let top_spacer =
-                                ((avail_h - 240.0) * 0.42).max(28.0) + transition_slide_y;
+                                ((avail_h - 240.0) * 0.42).max(28.0) + welcome_slide_y;
                             ui.add_space(top_spacer);
 
                             ui.vertical_centered(|ui| {
-                                ui.label(self.typo.text(
+                                let heading_resp = ui.label(self.typo.text(
                                     TextRole::Display,
                                     t(self.lang, TextKey::WelcomeHeading),
                                     self.colors.on_surface,
                                 ));
+                                self.last_welcome_heading_center_y = heading_resp.rect.center().y;
                             });
 
                             ui.add_space(26.0);
@@ -3115,12 +3394,19 @@ impl eframe::App for GeminiDesktopApp {
                                 self.typo,
                             );
                             composer_actions = res.actions;
-                            self.composer_focused_or_hovered = res.focused_or_hovered;
+                            self.composer_focused = res.focused;
+                            self.composer_hovered = res.hovered;
+                            if res.text_changed {
+                                self.composer_last_typed_at = Some(Instant::now());
+                            }
+                            self.last_welcome_composer_top_y = res.card_rect.top();
+                            self.last_welcome_composer_height = res.card_rect.height().max(92.0);
 
                             if main_rect.height() > 10.0 {
                                 self.welcome_composer_center_y =
-                                    ((res.card_center_y - main_rect.top()) / main_rect.height())
-                                        .clamp(0.30, 0.72);
+                                    ((res.card_rect.center().y - main_rect.top())
+                                        / main_rect.height())
+                                    .clamp(0.30, 0.72);
                             }
 
                             if matches!(self.bridge_status, BridgeStatus::AuthRequired) {
@@ -3143,7 +3429,9 @@ impl eframe::App for GeminiDesktopApp {
                             }
                         });
                 } else {
-                    egui::Panel::bottom("gemini_composer_dock")
+                    let is_gliding_from_welcome = self.welcome_to_chat.is_active();
+
+                    let dock_resp = egui::Panel::bottom("gemini_composer_dock")
                         .resizable(false)
                         .frame(
                             Frame::new()
@@ -3158,46 +3446,61 @@ impl eframe::App for GeminiDesktopApp {
                                 }),
                         )
                         .show(ui, |ui| {
-                            let models_status = ModelsUiStatus {
-                                syncing: matches!(
-                                    self.models_sync_state,
-                                    ModelsSyncState::Syncing(_)
-                                ),
-                                sync_error: match &self.models_sync_state {
-                                    ModelsSyncState::Failed(msg) => Some(msg.as_str()),
-                                    _ => None,
-                                },
-                                switching_model: self
-                                    .pending_model_switch
-                                    .as_ref()
-                                    .map(|(_, name, _)| name.as_str()),
-                                switching_thinking: self.pending_thinking_switch.is_some(),
-                                thinking_available: self.thinking_level_available,
-                            };
-                            let res = render_composer(
-                                ui,
-                                &mut self.chat.composer_text,
-                                &self.chat.composer_attachments,
-                                &self.attachments,
-                                &mut self.composer_ui,
-                                &self.active_model_name,
-                                models_status,
-                                col_max_w,
-                                is_generating,
-                                self.settings.send_on_enter,
-                                &self.luma_veil,
-                                self.has_wgpu_pipeline,
-                                self.lang,
-                                self.settings.theme,
-                                &self.colors,
-                                self.typo,
-                            );
-                            composer_actions = res.actions;
-                            self.composer_focused_or_hovered = res.focused_or_hovered;
+                            if is_gliding_from_welcome {
+                                // Alt rıhtım kesin son yüksekliğini korur (0 layout sıçraması);
+                                // yazma kutusunun kendisi aşağıda ortadan alta pürüzsüz kayarak çizilir.
+                                ui.allocate_space(Vec2::new(
+                                    ui.available_width(),
+                                    self.last_welcome_composer_height.max(106.0),
+                                ));
+                            } else {
+                                let models_status = ModelsUiStatus {
+                                    syncing: matches!(
+                                        self.models_sync_state,
+                                        ModelsSyncState::Syncing(_)
+                                    ),
+                                    sync_error: match &self.models_sync_state {
+                                        ModelsSyncState::Failed(msg) => Some(msg.as_str()),
+                                        _ => None,
+                                    },
+                                    switching_model: self
+                                        .pending_model_switch
+                                        .as_ref()
+                                        .map(|(_, name, _)| name.as_str()),
+                                    switching_thinking: self.pending_thinking_switch.is_some(),
+                                    thinking_available: self.thinking_level_available,
+                                };
+                                let res = render_composer(
+                                    ui,
+                                    &mut self.chat.composer_text,
+                                    &self.chat.composer_attachments,
+                                    &self.attachments,
+                                    &mut self.composer_ui,
+                                    &self.active_model_name,
+                                    models_status,
+                                    col_max_w,
+                                    is_generating,
+                                    self.settings.send_on_enter,
+                                    &self.luma_veil,
+                                    self.has_wgpu_pipeline,
+                                    self.lang,
+                                    self.settings.theme,
+                                    &self.colors,
+                                    self.typo,
+                                );
+                                composer_actions = res.actions;
+                                self.composer_focused = res.focused;
+                                self.composer_hovered = res.hovered;
+                                if res.text_changed {
+                                    self.composer_last_typed_at = Some(Instant::now());
+                                }
+                            }
                         });
+                    let final_composer_top_y = dock_resp.response.rect.top() + 24.0;
 
+                    // Şeffaf iç panel: arka plandaki welcome_glow sohbete geçerken yumuşakça sönümlenebilir
                     egui::CentralPanel::default()
-                        .frame(Frame::new().fill(self.colors.surface))
+                        .frame(Frame::NONE)
                         .show(ui, |ui| {
                             chat_actions = render_chat_view(
                                 ui,
@@ -3209,14 +3512,84 @@ impl eframe::App for GeminiDesktopApp {
                                 self.gemini_logo.as_ref(),
                                 col_max_w,
                                 lightbox_open,
-                                transition_opacity,
-                                transition_slide_y,
+                                &self.choreography,
+                                &mut self.auto_scroll,
+                                snapped_auto_scroll_y,
+                                &mut self.bubble_springs,
+                                dt,
+                                self.settings.reduce_motion,
                                 self.lang,
                                 self.settings.theme,
                                 &self.colors,
                                 self.typo,
                             );
                         });
+
+                    if is_gliding_from_welcome {
+                        // 1. "Nereden başlayalım?" başlığı yukarı süzülerek yumuşakça fade-out olur
+                        let heading_alpha = self.welcome_to_chat.heading_opacity();
+                        if heading_alpha > 0.005 {
+                            let h_col = Color32::from_rgba_unmultiplied(
+                                self.colors.on_surface.r(),
+                                self.colors.on_surface.g(),
+                                self.colors.on_surface.b(),
+                                (self.colors.on_surface.a() as f32 * heading_alpha).round() as u8,
+                            );
+                            ui.painter().text(
+                                pos2(main_rect.center().x, self.welcome_to_chat.heading_y()),
+                                Align2::CENTER_CENTER,
+                                t(self.lang, TextKey::WelcomeHeading),
+                                self.typo.font_id(TextRole::Display),
+                                h_col,
+                            );
+                        }
+
+                        // 2. Yazma kutusu ekran ortasından alt rıhtıma pürüzsüzce (cubic ease-out) kayar
+                        let glide_y = self.welcome_to_chat.composer_top_y(final_composer_top_y);
+                        let models_status = ModelsUiStatus {
+                            syncing: matches!(self.models_sync_state, ModelsSyncState::Syncing(_)),
+                            sync_error: match &self.models_sync_state {
+                                ModelsSyncState::Failed(msg) => Some(msg.as_str()),
+                                _ => None,
+                            },
+                            switching_model: self
+                                .pending_model_switch
+                                .as_ref()
+                                .map(|(_, name, _)| name.as_str()),
+                            switching_thinking: self.pending_thinking_switch.is_some(),
+                            thinking_available: self.thinking_level_available,
+                        };
+                        egui::Area::new(egui::Id::unique("welcome_glide_composer"))
+                            .order(Order::Middle)
+                            .fixed_pos(pos2(main_rect.left(), glide_y))
+                            .show(&ctx, |ui| {
+                                ui.set_width(main_rect.width());
+                                let res = render_composer(
+                                    ui,
+                                    &mut self.chat.composer_text,
+                                    &self.chat.composer_attachments,
+                                    &self.attachments,
+                                    &mut self.composer_ui,
+                                    &self.active_model_name,
+                                    models_status,
+                                    col_max_w,
+                                    is_generating,
+                                    self.settings.send_on_enter,
+                                    &self.luma_veil,
+                                    self.has_wgpu_pipeline,
+                                    self.lang,
+                                    self.settings.theme,
+                                    &self.colors,
+                                    self.typo,
+                                );
+                                composer_actions = res.actions;
+                                self.composer_focused = res.focused;
+                                self.composer_hovered = res.hovered;
+                                if res.text_changed {
+                                    self.composer_last_typed_at = Some(Instant::now());
+                                }
+                            });
+                    }
                 }
             });
 
@@ -3256,34 +3629,18 @@ impl eframe::App for GeminiDesktopApp {
         // 4. Sidebar aksiyonları
         for act in sidebar_actions {
             match act {
-                SidebarAction::NewChat => {
-                    self.last_chat_nav_at = Some(Instant::now());
-                    self.pending_auth_loss = None;
-                    self.chat.create_new_conversation();
-                    self.welcome_glow.restart();
-                    self.view_transition.restart();
-                    self.bridge.send(BridgeCommand::NewChat);
-                }
-                SidebarAction::SelectConversation(id) => {
-                    self.last_chat_nav_at = Some(Instant::now());
-                    self.pending_auth_loss = None;
-                    self.view_transition.restart();
-                    if let Some((request_id, remote_id)) = self.chat.begin_select_conversation(&id)
-                    {
-                        self.bridge.send(BridgeCommand::SelectConversation {
-                            request_id,
-                            remote_id,
-                            force_navigate: false,
-                        });
-                    }
-                    self.prune_and_restore_textures();
-                }
+                SidebarAction::NewChat => self.request_new_chat(),
+                SidebarAction::SelectConversation(id) => self.request_select_conversation(id),
                 SidebarAction::TogglePin(id) => {
                     self.chat.toggle_pin(&id);
                     self.save_history();
                 }
                 SidebarAction::DeleteConversation(id) => {
-                    self.chat.begin_delete_conversation(&id);
+                    if let Some(remote_id) = self.chat.begin_delete_conversation(&id) {
+                        self.bridge
+                            .send(BridgeCommand::DeleteConversation { remote_id });
+                    }
+                    self.save_history();
                     ctx.request_repaint();
                 }
                 SidebarAction::LoadMoreConversations => {
@@ -3408,7 +3765,9 @@ impl eframe::App for GeminiDesktopApp {
                     if let Some((request_id, remote_id)) =
                         self.chat.manual_retry_active_conversation()
                     {
-                        self.view_transition.restart();
+                        self.auto_scroll.cancel();
+                        self.choreography
+                            .begin_simple_fade_in(0.18, self.settings.reduce_motion);
                         self.bridge.send(BridgeCommand::SelectConversation {
                             request_id,
                             remote_id,
@@ -3458,7 +3817,11 @@ impl eframe::App for GeminiDesktopApp {
                 || welcome_glow_animating
                 || is_history_loading_now,
             springs_animating: springs_animating
-                || self.view_transition.is_active()
+                || self.choreography.is_active()
+                || self.auto_scroll.is_active()
+                || self.bubble_springs.is_active()
+                || self.welcome_to_chat.is_active()
+                || self.header_title.is_active()
                 || self.chat.has_deleting_conversations()
                 || self.composer_ui.is_animating()
                 || self.sidebar_ui.is_animating(),

@@ -6,10 +6,12 @@ use crate::backend::session::{
 use crate::backend::stream_parser::{MarkdownBlock, StreamParser, StreamUpdate};
 use crate::backend::webview_bridge::{RemoteConversationItem, RemoteConversationTurn};
 use crate::state::attachment::AttachmentId;
-use crate::utils::perf::SpringValue;
+use crate::ui::markdown::{blocks_rendered_char_len, blocks_rendered_text};
+use crate::utils::perf::{SpringValue, StreamFadeBuffer};
 use crate::utils::privacy::{dpapi_decrypt_user_scope, dpapi_encrypt_user_scope};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 use uuid::Uuid;
@@ -36,9 +38,6 @@ impl MessageStatus {
     }
 }
 
-/// Akıcı yanıt yazım animasyonunda ön uç yumuşak ease-out belirme penceresi (karakter cinsinden).
-pub const STREAM_REVEAL_FADE_CHARS: f32 = 24.0;
-
 /// Yerel DPAPI önbelleğindeki sabitlenmemiş eski kayıtların otomatik temizlenme süresi (3 hafta).
 pub const LOCAL_CACHE_MAX_AGE_DAYS: i64 = 21;
 
@@ -52,11 +51,9 @@ pub struct ChatMessage {
     pub thinking_ms: Option<u64>,
     pub tokens_per_sec: Option<f32>,
     pub entrance: SpringValue,
-    /// Uyarlanabilir tamponlu akıcı yazım başlığı (görünür karakter konumu).
-    /// `None` olduğunda tüm metin %100 opak ve animasyon tamamen durmuştur (0 FPS idle).
-    pub reveal_head: Option<f32>,
-    /// Damped/yumuşatılmış akıcı yazım hızı (karakter/sn); "tak tak" sıçramaları yok eder.
-    pub reveal_velocity: f32,
+    /// Canlı stream sırasında yeni eklenen parçaların zaman damgalı (~220 ms ease-out) fade-in tamponu.
+    /// Eski/tamamlanmış mesajlarda tamamen boştur (0 maliyet, 0 FPS IdleSleep).
+    pub stream_fade: StreamFadeBuffer,
     /// Uzun sohbetlerde görünmeyen mesajların layout yükünü azaltmak için ölçülmüş `(sütun_genişliği, yükseklik)`.
     pub cached_layout_height: Option<(f32, f32)>,
 }
@@ -65,18 +62,20 @@ impl ChatMessage {
     pub fn user(content: &str, attachments: Vec<AttachmentId>) -> Self {
         let mut entrance = SpringValue::md3_emphasized(0.0);
         entrance.set_target(1.0);
+        let parser = StreamParser::from_complete(content);
+        let mut stream_fade = StreamFadeBuffer::new();
+        stream_fade.mark_all_settled(blocks_rendered_char_len(parser.blocks()));
         Self {
             id: Uuid::new_v4().to_string(),
             role: MessageRole::User,
-            parser: StreamParser::from_complete(content),
+            parser,
             attachments,
             status: MessageStatus::Complete,
             created_at: Utc::now(),
             thinking_ms: None,
             tokens_per_sec: None,
             entrance,
-            reveal_head: None,
-            reveal_velocity: 0.0,
+            stream_fade,
             cached_layout_height: None,
         }
     }
@@ -94,8 +93,7 @@ impl ChatMessage {
             thinking_ms: None,
             tokens_per_sec: None,
             entrance,
-            reveal_head: Some(0.0),
-            reveal_velocity: 0.0,
+            stream_fade: StreamFadeBuffer::new(),
             cached_layout_height: None,
         }
     }
@@ -103,18 +101,20 @@ impl ChatMessage {
     pub fn loaded_from_history(role: MessageRole, content: &str) -> Self {
         let mut entrance = SpringValue::md3_emphasized(1.0);
         entrance.snap(1.0);
+        let parser = StreamParser::from_complete(content);
+        let mut stream_fade = StreamFadeBuffer::new();
+        stream_fade.mark_all_settled(blocks_rendered_char_len(parser.blocks()));
         Self {
             id: Uuid::new_v4().to_string(),
             role,
-            parser: StreamParser::from_complete(content),
+            parser,
             attachments: Vec::new(),
             status: MessageStatus::Complete,
             created_at: Utc::now(),
             thinking_ms: None,
             tokens_per_sec: None,
             entrance,
-            reveal_head: None,
-            reveal_velocity: 0.0,
+            stream_fade,
             cached_layout_height: None,
         }
     }
@@ -127,9 +127,26 @@ impl ChatMessage {
         self.parser.blocks()
     }
 
+    #[cfg(test)]
     pub fn reconcile_snapshot(&mut self, markdown: &str) -> StreamUpdate {
+        self.reconcile_snapshot_with_fade(markdown, 1.0, false)
+    }
+
+    pub fn reconcile_snapshot_with_fade(
+        &mut self,
+        markdown: &str,
+        speed_multiplier: f32,
+        reduce_motion: bool,
+    ) -> StreamUpdate {
         let prev_len = self.parser.raw_text().len();
         let update = self.parser.reconcile_snapshot(markdown);
+        let rendered = blocks_rendered_text(self.parser.blocks());
+        self.stream_fade.ingest_rendered_text(
+            &rendered,
+            Instant::now(),
+            speed_multiplier,
+            reduce_motion,
+        );
         if update.added_chars > 0
             || !update.new_images.is_empty()
             || self.parser.raw_text().len() != prev_len
@@ -146,66 +163,19 @@ impl ChatMessage {
         }
     }
 
-    /// Uyarlanabilir tamponlu ipeksi yazım motoru (adaptive smoothed reveal cursor):
-    /// DOM'dan parçalar büyük bloklar halinde gelse bile hızı üstel sönümleme ile
-    /// yumuşatarak 60/144Hz'de akıcı biçimde açar; tampon tamamen ekrana dökülünce
-    /// `None` durumuna geçip 0 FPS idle-sleep modunu korur.
-    pub fn step_reveal(&mut self, dt: f32, speed_multiplier: f32, reduce_motion: bool) -> bool {
-        let Some(head) = self.reveal_head else {
-            self.reveal_velocity = 0.0;
-            return false;
-        };
-
-        let total_chars = self.raw_content().chars().count() as f32;
+    /// Cümle cümle canlı stream fade-in tamponunu ilerletir (400 ms stall güvenlik boşaltması
+    /// dahil). Son cümlenin ~400 ms fade-in'i bittiği an `false` dönerek 0 FPS `IdleSleep` sağlar.
+    pub fn step_stream_fade(&mut self, now: Instant, reduce_motion: bool) -> bool {
         if reduce_motion {
-            self.reveal_velocity = 0.0;
-            if !self.status.is_active() {
-                self.reveal_head = None;
-            } else {
-                self.reveal_head = Some(total_chars + STREAM_REVEAL_FADE_CHARS);
-            }
+            self.stream_fade.clear_and_settle();
             return false;
         }
-
-        let target = total_chars + STREAM_REVEAL_FADE_CHARS;
-        let backlog = (target - head).max(0.0);
-        if backlog <= 0.25 {
-            self.reveal_velocity = 0.0;
-            if !self.status.is_active() {
-                self.reveal_head = None;
-                return false;
-            }
-            self.reveal_head = Some(target);
+        if !self.stream_fade.is_active() {
             return false;
         }
-
-        let mult = speed_multiplier.clamp(0.5, 2.0);
-        let dt_clamped = dt.clamp(0.0005, 0.05);
-
-        // Yeni gelen kelime/cümle parçalarını yapay gecikme olmadan (~180 ms içinde)
-        // yumuşak ease-out fade-in ile ekrana döken yüksek tepkili akış hızı
-        let target_window_secs = if self.status.is_active() { 0.18 } else { 0.15 };
-        let desired_vel = ((backlog / target_window_secs) * mult).clamp(95.0 * mult, 1400.0 * mult);
-
-        // Hızlı ivmelenme, yumuşak sönümleme -> sıfır yapay gecikme + ipeksi kuyruk açılışı
-        let damping_rate = if desired_vel > self.reveal_velocity {
-            18.0
-        } else {
-            9.5
-        };
-        let blend = 1.0 - (-damping_rate * dt_clamped).exp();
-        self.reveal_velocity += (desired_vel - self.reveal_velocity) * blend;
-
-        let next = (head + self.reveal_velocity * dt_clamped).min(target);
-        self.reveal_head = Some(next);
-
-        if next >= target - 0.25 && !self.status.is_active() {
-            self.reveal_head = None;
-            self.reveal_velocity = 0.0;
-            false
-        } else {
-            true
-        }
+        let rendered = blocks_rendered_text(self.parser.blocks());
+        self.stream_fade
+            .tick(&rendered, now, self.status.is_active(), reduce_motion)
     }
 }
 
@@ -346,6 +316,10 @@ pub struct StartedTurn {
     pub turn_id: u64,
     pub is_new_chat: bool,
     pub expected_remote_id: Option<String>,
+    pub user_msg_id: String,
+    pub assistant_msg_id: String,
+    /// Yeni mesajın hemen üstündeki son en fazla 4 mesajın kimliği (alttan üste sırayla; yay zincir tepkisi için).
+    pub preceding_msg_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,6 +365,15 @@ pub struct ChatState {
     pub last_load_more_finished_at: Option<Instant>,
     /// Ardışık boş sayfalama yanıtı sayacı (`has_more` erken kapanmasını önler).
     pub consecutive_empty_pages: u8,
+    /// Yeni oluşturulan veya az önce mesaj gönderilen sohbetin uzak kimliği + zamanı.
+    /// Erken/eskimiş DOM taramalarının yeni aktif sohbeti alt sıraya itmesini engeller.
+    pub recently_active_remote: Option<(String, Instant)>,
+    /// Silinmekte olan veya silinmesi onaylanan uzak sohbetlerin tombstone tablosu;
+    /// arada gelen senkronizasyon veya "Yenile" komutunun silinen sohbeti hortlatmasını engeller.
+    pub deleted_remote_tombstones: HashMap<String, Instant>,
+    /// Canlı stream fade-in hızı ve hareket azaltma tercihleri (UI ayarlarından senkronlanır).
+    pub stream_speed_multiplier: f32,
+    pub reduce_motion_flag: bool,
 }
 
 impl Default for ChatState {
@@ -422,6 +405,10 @@ impl ChatState {
             load_more_started_at: None,
             last_load_more_finished_at: None,
             consecutive_empty_pages: 0,
+            recently_active_remote: None,
+            deleted_remote_tombstones: HashMap::new(),
+            stream_speed_multiplier: 1.0,
+            reduce_motion_flag: false,
         }
     }
 
@@ -598,8 +585,10 @@ impl ChatState {
         id
     }
 
-    /// Sohbet silme işlemini ~240 ms süren yumuşak kaybolma/daralma animasyonuyla başlatır.
-    pub fn begin_delete_conversation(&mut self, id: &str) {
+    /// Sohbet silme işlemini ~240 ms süren yumuşak kaybolma/daralma animasyonuyla başlatır,
+    /// uzak sohbetse hemen tombstone ekleyerek arada gelen senkronizasyon/Yenile ile geri
+    /// gelmesini engeller ve WebView2 köprüsüne iletilecek `remote_id`'yi döndürür.
+    pub fn begin_delete_conversation(&mut self, id: &str) -> Option<String> {
         if self
             .active_load
             .as_ref()
@@ -607,6 +596,25 @@ impl ChatState {
             .unwrap_or(false)
         {
             self.active_load = None;
+        }
+
+        let remote_id_to_delete = self
+            .conversations
+            .iter()
+            .find(|c| c.summary.id == id)
+            .and_then(|c| c.summary.remote_id.clone());
+
+        if let Some(ref rid) = remote_id_to_delete {
+            self.deleted_remote_tombstones
+                .insert(rid.clone(), Instant::now());
+            if self
+                .recently_active_remote
+                .as_ref()
+                .map(|(r, _)| r == rid)
+                .unwrap_or(false)
+            {
+                self.recently_active_remote = None;
+            }
         }
 
         let alive_count = self
@@ -621,11 +629,12 @@ impl ChatState {
                 conv.summary.title = "Yeni sohbet".to_owned();
                 conv.summary.preview.clear();
                 conv.summary.remote_id = None;
+                conv.summary.remote_order = None;
                 conv.loading_history = false;
                 conv.load_error = None;
                 conv.deleting_progress = None;
             }
-            return;
+            return remote_id_to_delete;
         }
 
         if let Some(conv) = self.conversations.iter_mut().find(|c| c.summary.id == id) {
@@ -644,6 +653,33 @@ impl ChatState {
                 self.active_conversation_id = next_id;
             }
         }
+
+        remote_id_to_delete
+    }
+
+    /// WebView2 DOM silmesi başarıyla doğrulandığında tombstone'u pekiştirir ve kalan kopyaları temizler.
+    pub fn confirm_remote_deleted(&mut self, remote_id: &str) {
+        self.deleted_remote_tombstones
+            .insert(remote_id.to_owned(), Instant::now());
+        self.conversations
+            .retain(|c| c.summary.remote_id.as_deref() != Some(remote_id));
+        if self.conversations.is_empty() {
+            let fresh = Conversation::new_empty("Yeni sohbet");
+            self.active_conversation_id = fresh.summary.id.clone();
+            self.conversations.push(fresh);
+        } else if !self
+            .conversations
+            .iter()
+            .any(|c| c.summary.id == self.active_conversation_id)
+        {
+            self.active_conversation_id = self.conversations[0].summary.id.clone();
+        }
+    }
+
+    /// WebView2 DOM silmesi gerçekten başarısız olursa tombstone'u kaldırır ki arayüz gerçek
+    /// Gemini durumunu dürüstçe yansıtsın.
+    pub fn revert_delete_tombstone(&mut self, remote_id: &str) {
+        self.deleted_remote_tombstones.remove(remote_id);
     }
 
     /// Silinen sohbet satırlarının kapanma animasyonlarını (~240 ms) ilerletir ve bitenleri listeden kaldırır.
@@ -702,6 +738,36 @@ impl ChatState {
     pub fn toggle_pin(&mut self, id: &str) {
         if let Some(conv) = self.conversations.iter_mut().find(|c| c.summary.id == id) {
             conv.summary.pinned = !conv.summary.pinned;
+        }
+        self.sort_conversations();
+    }
+
+    /// Yeni oluşturulan veya az önce mesaj gönderilen sohbeti sabitlenmişlerin hemen altına
+    /// (normal sohbetlerin en üstüne) yerleştirir; mevcut üst sırayı kaydırmadan korur.
+    pub fn promote_conversation_to_top(&mut self, conv_id: &str) {
+        let now = Utc::now();
+        let Some(idx) = self.conversations.iter().position(|c| c.summary.id == conv_id) else {
+            return;
+        };
+        let is_pinned = self.conversations[idx].summary.pinned;
+        let remote_id_opt = self.conversations[idx].summary.remote_id.clone();
+
+        if !is_pinned {
+            for conv in &mut self.conversations {
+                if conv.summary.id != conv_id && !conv.summary.pinned {
+                    if let Some(ord) = &mut conv.summary.remote_order {
+                        *ord = ord.saturating_add(1);
+                    }
+                }
+            }
+            self.conversations[idx].summary.remote_order = Some(0);
+        }
+        self.conversations[idx].summary.updated_at = now;
+        self.conversations[idx].summary.cached_at = Some(now);
+        self.conversations[idx].summary.last_accessed_at = Some(now);
+
+        if let Some(rid) = remote_id_opt {
+            self.recently_active_remote = Some((rid, Instant::now()));
         }
         self.sort_conversations();
     }
@@ -789,9 +855,6 @@ impl ChatState {
         };
 
         local.summary.remote_id = Some(clean_remote.to_owned());
-        if local.summary.remote_order.is_none() {
-            local.summary.remote_order = Some(0);
-        }
         if absorbed_pinned {
             local.summary.pinned = true;
         }
@@ -806,6 +869,7 @@ impl ChatState {
             local.summary.title = real_title;
         }
 
+        self.promote_conversation_to_top(&local_conv_id);
         true
     }
 
@@ -872,13 +936,15 @@ impl ChatState {
         }
     }
 
-    /// Oturum yenilendiğinde veya çıkış yapıldığında sayfalama durumunu sıfırlar.
+    /// Oturum yenilendiğinde, manuel "Yenile" basıldığında veya çıkış yapıldığında sayfalama
+    /// ve geçici yerel üst-sıra koruma durumunu sıfırlar ki canlı Gemini DOM sırası birebir yansısın.
     pub fn reset_pagination_state(&mut self) {
         self.loading_more_conversations = false;
         self.has_more_conversations = true;
         self.load_more_started_at = None;
         self.last_load_more_finished_at = None;
         self.consecutive_empty_pages = 0;
+        self.recently_active_remote = None;
     }
 
     /// Kullanıcı yukarı çıkıp tekrar aşağı kaydırdığında veya yeniden dene tıkladığında
@@ -899,9 +965,12 @@ impl ChatState {
 
     /// Gerçek Google Gemini sohbet listesini (başlık, ID ve sabitlenme durumuyla) sol menüye birleştirir.
     /// Hesap/profil/sistem öğelerini ("Google Hesabı: ...", `@`, geçersiz `remote_id`) kesin olarak reddeder.
+    /// Gemini DOM'undaki görsel/kronolojik sırayı birebir korur ve yeni oluşturulan/mesaj gönderilen
+    /// aktif sohbetin erken DOM senkronizasyonuyla alt sıraya düşmesini engeller.
     /// Dönüş: Mevcut listeye yeni eklenen benzersiz sohbet sayısı.
     pub fn merge_remote_conversations(&mut self, remote_list: Vec<RemoteConversationItem>) -> usize {
-        // Daha önceden bellekte birikmiş olası bozuk sistem/hesap kayıtlarını da temizle
+        // Daha önceden bellekte birikmiş olası bozuk sistem/hesap kayıtlarını ve silinmiş
+        // (tombstone) sohbetleri temizle; silinen sohbet asla hortlamaz.
         self.conversations.retain(|c| {
             let valid_id = c
                 .summary
@@ -911,27 +980,124 @@ impl ChatState {
                 .unwrap_or(true);
             let bad_title =
                 c.summary.remote_id.is_some() && is_disallowed_conversation_title(&c.summary.title);
-            valid_id && !bad_title
+            let is_tombstoned_and_gone = c.deleting_progress.is_none()
+                && c.summary
+                    .remote_id
+                    .as_deref()
+                    .map(|rid| self.deleted_remote_tombstones.contains_key(rid))
+                    .unwrap_or(false);
+            valid_id && !bad_title && !is_tombstoned_and_gone
         });
 
-        let mut added_count = 0usize;
-        let base_time = Utc::now();
+        // 1. Gelen canlı listeyi kesin geliş (Gemini DOM) sırasıyla tekilleştir (tombstone'ları ele)
         let mut live_ids = std::collections::HashSet::with_capacity(remote_list.len());
-        let mut live_order_cursor = 0u32;
-
+        let mut live_ordered: Vec<RemoteConversationItem> = Vec::with_capacity(remote_list.len());
         for item in remote_list.into_iter().take(1500) {
             if !is_valid_remote_conversation_id(&item.remote_id) {
                 continue;
             }
+            if self.deleted_remote_tombstones.contains_key(&item.remote_id) {
+                continue;
+            }
+            if is_disallowed_conversation_title(item.title.trim()) {
+                continue;
+            }
+            if live_ids.insert(item.remote_id.clone()) {
+                live_ordered.push(item);
+            }
+        }
+
+        // 2. Yeni oluşturulan veya az önce mesaj atılan aktif sohbeti koru:
+        //    WebView2 sol menüsü henüz DOM'a eklemediyse veya 4 sn içindeki erken snapshot eski sırada
+        //    geldiyse en üstte (sabitlenenlerin hemen altında) tut; Gemini DOM en üste alınca temizle.
+        let active_stream_rid = self.active_stream.as_ref().and_then(|s| {
+            self.conversations
+                .iter()
+                .find(|c| c.summary.id == s.conversation_id)
+                .and_then(|c| c.summary.remote_id.clone())
+        });
+        let recent_rid_info = self
+            .recently_active_remote
+            .as_ref()
+            .filter(|(_, ts)| ts.elapsed().as_secs_f32() < 25.0)
+            .map(|(rid, ts)| (rid.clone(), ts.elapsed().as_secs_f32()));
+        let protected_rid = active_stream_rid
+            .clone()
+            .or_else(|| recent_rid_info.as_ref().map(|(rid, _)| rid.clone()));
+
+        let first_live_unpinned_rid = live_ordered
+            .iter()
+            .find(|item| !item.pinned)
+            .map(|item| item.remote_id.as_str());
+
+        if let Some((ref rid, _)) = recent_rid_info {
+            if first_live_unpinned_rid == Some(rid.as_str()) {
+                // Gemini DOM da yeni sohbeti zaten en üste taşıdı -> yerel koruma artık gereksiz
+                self.recently_active_remote = None;
+            }
+        }
+
+        let protected_is_pinned = protected_rid
+            .as_ref()
+            .map(|rid| {
+                live_ordered
+                    .iter()
+                    .find(|item| item.remote_id == *rid)
+                    .map(|item| item.pinned)
+                    .unwrap_or_else(|| {
+                        self.conversations
+                            .iter()
+                            .find(|c| c.summary.remote_id.as_deref() == Some(rid.as_str()))
+                            .map(|c| c.summary.pinned)
+                            .unwrap_or(false)
+                    })
+            })
+            .unwrap_or(false);
+        let protected_is_missing_from_live = !protected_is_pinned
+            && protected_rid
+                .as_ref()
+                .map(|rid| !live_ids.contains(rid))
+                .unwrap_or(false);
+        let protected_needs_top_pin_grace = !protected_is_pinned
+            && protected_rid
+                .as_ref()
+                .map(|rid| {
+                    let is_streaming_this = active_stream_rid.as_deref() == Some(rid.as_str());
+                    let very_fresh = recent_rid_info
+                        .as_ref()
+                        .map(|(r, secs)| r == rid && *secs < 4.5)
+                        .unwrap_or(false);
+                    (is_streaming_this || very_fresh) && first_live_unpinned_rid != Some(rid.as_str())
+                })
+                .unwrap_or(false);
+
+        let mut added_count = 0usize;
+        let base_time = Utc::now();
+        let mut pinned_cursor = 0u32;
+        let mut unpinned_cursor = if protected_is_missing_from_live || protected_needs_top_pin_grace
+        {
+            1u32
+        } else {
+            0u32
+        };
+
+        for item in live_ordered {
             let title_trimmed = item.title.trim();
-            if is_disallowed_conversation_title(title_trimmed) {
-                continue;
-            }
-            if !live_ids.insert(item.remote_id.clone()) {
-                continue;
-            }
-            let order_idx = live_order_cursor;
-            live_order_cursor = live_order_cursor.saturating_add(1);
+            let is_protected_override = protected_needs_top_pin_grace
+                && !item.pinned
+                && protected_rid.as_deref() == Some(item.remote_id.as_str());
+
+            let order_idx = if item.pinned {
+                let idx = pinned_cursor;
+                pinned_cursor = pinned_cursor.saturating_add(1);
+                idx
+            } else if is_protected_override {
+                0
+            } else {
+                let idx = unpinned_cursor;
+                unpinned_cursor = unpinned_cursor.saturating_add(1);
+                idx
+            };
             let ordered_ts = base_time - chrono::Duration::seconds(order_idx as i64 * 2);
 
             if let Some(existing) = self
@@ -962,15 +1128,22 @@ impl ChatState {
             }
         }
 
-        // Canlı listede yer almayan eski yerel önbellek sohbetleri varsa canlı listenin ALTINA it
-        // (eski önbellek zaman damgaları asla canlı Gemini sırasının önüne atlamasın)
+        // Canlı listede henüz yer almayan kayıtları sırala:
+        // - Az önce oluşturulan/mesaj atılan aktif sohbet en üstte (`remote_order = Some(0)`) korunur!
+        // - Eski önbellek kayıtları kendi mevcut göreli sıralarıyla canlı listenin ALTINDA tutulur.
         if !live_ids.is_empty() {
             let mut overflow_rank = 100_000u32;
             for conv in &mut self.conversations {
                 if let Some(rid) = &conv.summary.remote_id {
                     if !live_ids.contains(rid) {
-                        conv.summary.remote_order = Some(overflow_rank);
-                        overflow_rank = overflow_rank.saturating_add(1);
+                        if protected_rid.as_deref() == Some(rid.as_str()) {
+                            if !conv.summary.pinned {
+                                conv.summary.remote_order = Some(0);
+                            }
+                        } else {
+                            conv.summary.remote_order = Some(overflow_rank);
+                            overflow_rank = overflow_rank.saturating_add(1);
+                        }
                     }
                 }
             }
@@ -1121,7 +1294,16 @@ impl ChatState {
         conv.loading_history = false;
         conv.load_error = None;
 
+        let preceding_msg_ids: Vec<String> = conv
+            .messages
+            .iter()
+            .rev()
+            .take(4)
+            .map(|m| m.id.clone())
+            .collect();
+
         let user_msg = ChatMessage::user(&prompt, attachments);
+        let user_id = user_msg.id.clone();
         let assistant_msg = ChatMessage::assistant_thinking();
         let assistant_id = assistant_msg.id.clone();
         let conv_id = conv.summary.id.clone();
@@ -1132,19 +1314,23 @@ impl ChatState {
         self.active_stream = Some(ActiveStream {
             turn_id,
             conversation_id: conv_id.clone(),
-            message_id: assistant_id,
+            message_id: assistant_id.clone(),
             started_at: Instant::now(),
             first_token_at: None,
             total_chars: 0,
         });
-        self.recent_turn_conv = Some((turn_id, conv_id));
+        self.recent_turn_conv = Some((turn_id, conv_id.clone()));
         self.stick_to_bottom = true;
         self.scroll_to_bottom_requested = true;
+        self.promote_conversation_to_top(&conv_id);
 
         StartedTurn {
             turn_id,
             is_new_chat,
             expected_remote_id,
+            user_msg_id: user_id,
+            assistant_msg_id: assistant_id,
+            preceding_msg_ids,
         }
     }
 
@@ -1172,9 +1358,11 @@ impl ChatState {
             )
         };
 
+        let speed_mult = self.stream_speed_multiplier;
+        let reduce_motion = self.reduce_motion_flag;
         let update = {
             let msg = self.find_message_mut(&conv_id, &msg_id)?;
-            let update = msg.reconcile_snapshot(snapshot);
+            let update = msg.reconcile_snapshot_with_fade(snapshot, speed_mult, reduce_motion);
             if !snapshot.trim().is_empty() {
                 msg.status = MessageStatus::Streaming;
             }
@@ -1208,23 +1396,18 @@ impl ChatState {
             }
         }
         let stream = self.active_stream.take()?;
+        let speed_mult = self.stream_speed_multiplier;
+        let reduce_motion = self.reduce_motion_flag;
         let msg = self.find_message_mut(&stream.conversation_id, &stream.message_id)?;
         let update = if let Some(md) = final_markdown {
-            msg.reconcile_snapshot(md)
+            msg.reconcile_snapshot_with_fade(md, speed_mult, reduce_motion)
         } else {
             StreamUpdate::default()
         };
         msg.status = MessageStatus::Complete;
-        if let Some(conv) = self
-            .conversations
-            .iter_mut()
-            .find(|c| c.summary.id == stream.conversation_id)
-        {
-            let now = Utc::now();
-            conv.summary.updated_at = now;
-            conv.summary.cached_at = Some(now);
-            conv.summary.last_accessed_at = Some(now);
-        }
+        msg.stream_fade.flush_remaining(Instant::now(), reduce_motion);
+        let conv_id = stream.conversation_id.clone();
+        self.promote_conversation_to_top(&conv_id);
         Some((stream.message_id, update))
     }
 
@@ -1232,8 +1415,7 @@ impl ChatState {
         if let Some(stream) = self.active_stream.take() {
             if let Some(msg) = self.find_message_mut(&stream.conversation_id, &stream.message_id) {
                 msg.status = MessageStatus::Stopped;
-                msg.reveal_head = None;
-                msg.reveal_velocity = 0.0;
+                msg.stream_fade.clear_and_settle();
             }
         }
     }
@@ -1247,8 +1429,7 @@ impl ChatState {
         if let Some(stream) = self.active_stream.take() {
             if let Some(msg) = self.find_message_mut(&stream.conversation_id, &stream.message_id) {
                 msg.status = MessageStatus::Error(reason);
-                msg.reveal_head = None;
-                msg.reveal_velocity = 0.0;
+                msg.stream_fade.clear_and_settle();
             }
         }
     }
@@ -1307,23 +1488,26 @@ impl ChatState {
         self.active_conversation()
             .messages
             .iter()
-            .any(|m| m.reveal_head.is_some())
+            .any(|m| m.stream_fade.is_active())
     }
 
-    /// Hem mesaj giriş yaylarını hem de akıcı yanıt belirme (fade-in) animasyonlarını ilerletir.
+    /// Hem mesaj giriş yaylarını hem de zaman damgalı canlı stream fade-in tamponlarını ilerletir.
     pub fn step_message_animations(
         &mut self,
         dt: f32,
         speed_multiplier: f32,
         reduce_motion: bool,
     ) -> bool {
+        self.stream_speed_multiplier = speed_multiplier;
+        self.reduce_motion_flag = reduce_motion;
+        let now = Instant::now();
         let mut moving = false;
         let conv = self.active_conversation_mut();
         for msg in &mut conv.messages {
             if msg.entrance.step(dt, reduce_motion) {
                 moving = true;
             }
-            if msg.step_reveal(dt, speed_multiplier, reduce_motion) {
+            if msg.step_stream_fade(now, reduce_motion) {
                 moving = true;
             }
         }
@@ -1336,6 +1520,8 @@ impl ChatState {
         self.active_load = None;
         self.active_stream = None;
         self.recent_turn_conv = None;
+        self.recently_active_remote = None;
+        self.deleted_remote_tombstones.clear();
         self.search_query.clear();
         self.composer_text.clear();
         self.composer_attachments.clear();
@@ -1370,6 +1556,13 @@ impl ChatState {
             .conversations
             .iter()
             .filter(|c| {
+                let not_deleting = c.deleting_progress.is_none()
+                    && !c
+                        .summary
+                        .remote_id
+                        .as_deref()
+                        .map(|rid| self.deleted_remote_tombstones.contains_key(rid))
+                        .unwrap_or(false);
                 let has_data = !c.messages.is_empty() || c.summary.remote_id.is_some();
                 let valid_remote = c
                     .summary
@@ -1382,7 +1575,7 @@ impl ChatState {
                 // 21 günden (3 haftadan) eski sabitlenmemiş ve aktif olmayan yerel önbellek kayıtlarını at
                 let keep_fresh = c.summary.id == self.active_conversation_id
                     || !is_local_cache_entry_expired(&c.summary, now);
-                has_data && valid_remote && clean_title && keep_fresh
+                not_deleting && has_data && valid_remote && clean_title && keep_fresh
             })
             .take(300)
             .map(|c| {
@@ -1492,18 +1685,20 @@ impl ChatState {
                 .map(|m| {
                     let mut entrance = SpringValue::md3_emphasized(1.0);
                     entrance.snap(1.0);
+                    let parser = StreamParser::from_complete(&m.content);
+                    let mut stream_fade = StreamFadeBuffer::new();
+                    stream_fade.mark_all_settled(blocks_rendered_char_len(parser.blocks()));
                     ChatMessage {
                         id: m.id,
                         role: m.role,
-                        parser: StreamParser::from_complete(&m.content),
+                        parser,
                         attachments: Vec::new(),
                         status: MessageStatus::Complete,
                         created_at: m.created_at,
                         thinking_ms: None,
                         tokens_per_sec: None,
                         entrance,
-                        reveal_head: None,
-                        reveal_velocity: 0.0,
+                        stream_fade,
                         cached_layout_height: None,
                     }
                 })
@@ -1585,18 +1780,26 @@ mod tests {
     #[test]
     fn smooth_reveal_advances_and_settles_cleanly() {
         let mut msg = ChatMessage::assistant_thinking();
-        msg.reconcile_snapshot("Merhaba dünya, akıcı yanıt testi çalışıyor.");
+        msg.reconcile_snapshot("Merhaba **dünya**, akıcı `stream` fade-in testi çalışıyor.");
         msg.status = MessageStatus::Complete;
+        msg.stream_fade.flush_remaining(Instant::now(), false);
+        assert!(
+            msg.stream_fade.is_active(),
+            "Yeni eklenen stream cümlesi fade-in tamponunda aktif olmalı"
+        );
 
-        let mut settled = false;
-        for _ in 0..300 {
-            if !msg.step_reveal(1.0 / 60.0, 1.0, false) {
-                settled = true;
-                break;
-            }
-        }
-        assert!(settled);
-        assert!(msg.reveal_head.is_none());
+        // Eski/yüklenen geçmiş mesajlarda fade-in tamponu kesinlikle boş olmalı
+        let history_msg =
+            ChatMessage::loaded_from_history(MessageRole::Assistant, "Geçmiş mesaj metni");
+        assert!(
+            !history_msg.stream_fade.is_active(),
+            "Geçmiş/tamamlanmış mesajlarda stream fade-in çalışmamalı"
+        );
+
+        // ~400 ms cümle fade-in süresi (450 ms) dolunca tampon temizlenip 0 FPS IdleSleep'e geçmeli
+        let after = Instant::now() + std::time::Duration::from_millis(450);
+        assert!(!msg.step_stream_fade(after, false));
+        assert!(!msg.stream_fade.is_active());
     }
 
     #[test]
@@ -2252,5 +2455,283 @@ mod tests {
             .filter(|c| c.summary.remote_id.is_some())
             .count();
         assert_eq!(total, 110);
+    }
+
+    #[test]
+    fn newly_created_or_messaged_chat_stays_at_top_below_pinned_across_syncs_and_chunks() {
+        let mut chat = ChatState::new();
+
+        // 1. Mevcut 2 sabitlenmiş + 20 normal sohbet yüklenir
+        let mut initial = Vec::new();
+        for i in 1..=2 {
+            initial.push(RemoteConversationItem {
+                remote_id: format!("pin_conv_{i:06}"),
+                title: format!("Sabitli {i}"),
+                pinned: true,
+            });
+        }
+        for i in 1..=20 {
+            initial.push(RemoteConversationItem {
+                remote_id: format!("old_conv_{i:06}"),
+                title: format!("Eski Sohbet {i}"),
+                pinned: false,
+            });
+        }
+        assert_eq!(chat.merge_remote_conversations(initial.clone()), 22);
+
+        // 2. Kullanıcı yeni sohbet açıp "Gece Sohbeti" oluşturur ve remote_id bağlanır
+        chat.create_new_conversation();
+        let started = chat.begin_user_turn("İyi geceler".into(), Vec::new());
+        assert!(started.is_new_chat);
+        assert!(chat.reconcile_turn_remote(
+            started.turn_id,
+            "gece_sohbeti_01",
+            Some("Gece Sohbeti")
+        ));
+
+        let titles_now = |c: &ChatState| -> Vec<String> {
+            c.conversations
+                .iter()
+                .filter(|x| x.summary.remote_id.is_some())
+                .map(|x| x.summary.title.clone())
+                .collect()
+        };
+        let t1 = titles_now(&chat);
+        assert_eq!(t1[0], "Sabitli 1");
+        assert_eq!(t1[1], "Sabitli 2");
+        assert_eq!(
+            t1[2], "Gece Sohbeti",
+            "Yeni oluşturulan sohbet sabitlenmişlerin hemen altında en üstte yer almalı"
+        );
+        assert_eq!(t1[3], "Eski Sohbet 1");
+
+        // 3. WebView2'den henüz "Gece Sohbeti"ni içermeyen erken bir senkronizasyon gelse bile
+        //    "Gece Sohbeti" listenin en altına (100_000) düşürülmemeli!
+        chat.merge_remote_conversations(initial.clone());
+        let t2 = titles_now(&chat);
+        assert_eq!(
+            t2[2], "Gece Sohbeti",
+            "Erken senkronizasyon taze aktif sohbeti alt sıraya itmemeli"
+        );
+        assert_eq!(t2[3], "Eski Sohbet 1");
+
+        // 4. Ardından Gemini DOM "Gece Sohbeti"ni en üstte döndürüp alta yeni chunk (21..30) ekleyince
+        //    üst sıra bozulmadan yeni chunk alta eklenmeli
+        let mut with_new_and_chunk = vec![
+            RemoteConversationItem {
+                remote_id: "pin_conv_000001".into(),
+                title: "Sabitli 1".into(),
+                pinned: true,
+            },
+            RemoteConversationItem {
+                remote_id: "pin_conv_000002".into(),
+                title: "Sabitli 2".into(),
+                pinned: true,
+            },
+            RemoteConversationItem {
+                remote_id: "gece_sohbeti_01".into(),
+                title: "Gece Sohbeti".into(),
+                pinned: false,
+            },
+        ];
+        for i in 1..=30 {
+            with_new_and_chunk.push(RemoteConversationItem {
+                remote_id: format!("old_conv_{i:06}"),
+                title: format!("Eski Sohbet {i}"),
+                pinned: false,
+            });
+        }
+        let req = chat.begin_load_more_conversations().unwrap();
+        assert!(chat.accept_more_conversations_page(req, with_new_and_chunk, 10, true));
+        let t3 = titles_now(&chat);
+        assert_eq!(t3[0], "Sabitli 1");
+        assert_eq!(t3[1], "Sabitli 2");
+        assert_eq!(t3[2], "Gece Sohbeti");
+        assert_eq!(t3[3], "Eski Sohbet 1");
+        assert_eq!(t3[32], "Eski Sohbet 30");
+
+        // 5. Eski bir sohbete ("Eski Sohbet 15") yeni mesaj gönderilince anında en üste terfi etmeli
+        chat.begin_select_conversation("remote:old_conv_000015");
+        let _ = chat.begin_user_turn("Devam edelim".into(), Vec::new());
+        let t4 = titles_now(&chat);
+        assert_eq!(t4[0], "Sabitli 1");
+        assert_eq!(t4[1], "Sabitli 2");
+        assert_eq!(
+            t4[2], "Eski Sohbet 15",
+            "Mesaj gönderilen mevcut sohbet sabitlenmişlerin hemen altına (en üste) taşınmalı"
+        );
+        assert_eq!(t4[3], "Gece Sohbeti");
+    }
+
+    #[test]
+    fn deleted_conversation_tombstone_blocks_refresh_resurrection_until_reverted() {
+        let mut chat = ChatState::new();
+        let initial = vec![
+            RemoteConversationItem {
+                remote_id: "keep_chat_0001".into(),
+                title: "Kalacak Sohbet".into(),
+                pinned: false,
+            },
+            RemoteConversationItem {
+                remote_id: "ghost_chat_002".into(),
+                title: "Silinecek Sohbet".into(),
+                pinned: false,
+            },
+        ];
+        assert_eq!(chat.merge_remote_conversations(initial.clone()), 2);
+
+        // Kullanıcı "Sil" dediğinde remote_id döner ve tombstone anında aktif olur
+        let rid = chat.begin_delete_conversation("remote:ghost_chat_002");
+        assert_eq!(rid.as_deref(), Some("ghost_chat_002"));
+        assert!(chat.deleted_remote_tombstones.contains_key("ghost_chat_002"));
+
+        // Kapanma animasyonu (~240 ms, kare başı max 50 ms) tamamlanınca listeden çıkar
+        let mut removed = false;
+        for _ in 0..8 {
+            let (anim, did_remove) = chat.step_deleting_animations(0.05, false);
+            if did_remove {
+                removed = true;
+            }
+            if !anim {
+                break;
+            }
+        }
+        assert!(removed);
+        assert!(!chat
+            .conversations
+            .iter()
+            .any(|c| c.summary.remote_id.as_deref() == Some("ghost_chat_002")));
+
+        // Hemen ardından "Yenile" / SyncAll eski listeyle dönse bile silinen sohbet hortlamamalı!
+        let added = chat.merge_remote_conversations(initial.clone());
+        assert_eq!(added, 0);
+        assert!(
+            !chat
+                .conversations
+                .iter()
+                .any(|c| c.summary.remote_id.as_deref() == Some("ghost_chat_002")),
+            "Tombstone aktifken Yenile komutu silinen sohbeti geri getirememeli"
+        );
+
+        // DOM silme başarısız olursa tombstone kaldırılır ve bir sonraki senkronizasyon dürüstçe geri ekler
+        chat.revert_delete_tombstone("ghost_chat_002");
+        let restored = chat.merge_remote_conversations(initial);
+        assert_eq!(restored, 1);
+        assert!(chat
+            .conversations
+            .iter()
+            .any(|c| c.summary.remote_id.as_deref() == Some("ghost_chat_002")));
+    }
+
+    #[test]
+    fn live_dom_refresh_repositions_previously_lower_chats_to_exact_top_order() {
+        let mut chat = ChatState::new();
+        let initial = vec![
+            RemoteConversationItem {
+                remote_id: "pin_alpha_0001".into(),
+                title: "Sabitli 1".into(),
+                pinned: true,
+            },
+            RemoteConversationItem {
+                remote_id: "pin_beta_00002".into(),
+                title: "Sabitli 2".into(),
+                pinned: true,
+            },
+            RemoteConversationItem {
+                remote_id: "chat_old_00001".into(),
+                title: "Eski 1".into(),
+                pinned: false,
+            },
+            RemoteConversationItem {
+                remote_id: "chat_old_00002".into(),
+                title: "Eski 2".into(),
+                pinned: false,
+            },
+            RemoteConversationItem {
+                remote_id: "chat_old_00003".into(),
+                title: "Eski 3".into(),
+                pinned: false,
+            },
+            RemoteConversationItem {
+                remote_id: "chat_old_00004".into(),
+                title: "Üste Çıkan A".into(),
+                pinned: false,
+            },
+            RemoteConversationItem {
+                remote_id: "chat_old_00005".into(),
+                title: "Üste Çıkan B".into(),
+                pinned: false,
+            },
+            RemoteConversationItem {
+                remote_id: "chat_chunk_006".into(),
+                title: "Derin Chunk 6".into(),
+                pinned: false,
+            },
+        ];
+        chat.merge_remote_conversations(initial);
+
+        // Kullanıcı manuel "Yenile" yaptığında yerel geçici koruma temizlenir
+        chat.promote_conversation_to_top("remote:chat_old_00003");
+        chat.reset_pagination_state();
+
+        // Canlı DOM taramasında eskiden alt sırada olan "Üste Çıkan B" ve "Üste Çıkan A" artık en üstte
+        let live_top = vec![
+            RemoteConversationItem {
+                remote_id: "pin_alpha_0001".into(),
+                title: "Sabitli 1".into(),
+                pinned: true,
+            },
+            RemoteConversationItem {
+                remote_id: "pin_beta_00002".into(),
+                title: "Sabitli 2".into(),
+                pinned: true,
+            },
+            RemoteConversationItem {
+                remote_id: "chat_old_00005".into(),
+                title: "Üste Çıkan B".into(),
+                pinned: false,
+            },
+            RemoteConversationItem {
+                remote_id: "chat_old_00004".into(),
+                title: "Üste Çıkan A".into(),
+                pinned: false,
+            },
+            RemoteConversationItem {
+                remote_id: "chat_old_00001".into(),
+                title: "Eski 1".into(),
+                pinned: false,
+            },
+            RemoteConversationItem {
+                remote_id: "chat_old_00002".into(),
+                title: "Eski 2".into(),
+                pinned: false,
+            },
+            RemoteConversationItem {
+                remote_id: "chat_old_00003".into(),
+                title: "Eski 3".into(),
+                pinned: false,
+            },
+        ];
+        chat.merge_remote_conversations(live_top);
+
+        let ordered_titles: Vec<&str> = chat
+            .conversations
+            .iter()
+            .filter(|c| c.summary.remote_id.is_some())
+            .map(|c| c.summary.title.as_str())
+            .collect();
+        assert_eq!(
+            ordered_titles,
+            vec![
+                "Sabitli 1",
+                "Sabitli 2",
+                "Üste Çıkan B",
+                "Üste Çıkan A",
+                "Eski 1",
+                "Eski 2",
+                "Eski 3",
+                "Derin Chunk 6",
+            ]
+        );
     }
 }

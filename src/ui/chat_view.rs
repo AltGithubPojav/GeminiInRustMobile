@@ -13,7 +13,9 @@ use crate::utils::i18n::{
     fmt_image_failed_attempts, fmt_thinking_seconds, fmt_tokens_per_sec, fmt_zoom_pct, t, Lang,
     TextKey,
 };
-use crate::utils::perf::SpringValue;
+use crate::utils::perf::{
+    BubbleSpringField, ChatTransitionChoreography, DeceleratingAutoScroll, SpringValue,
+};
 use egui::{
     pos2, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Order,
     Pos2, Rect, ScrollArea, Sense, Stroke, TextureHandle, Ui, Vec2,
@@ -94,7 +96,9 @@ impl LightboxState {
     }
 }
 
-/// Dolu sohbet akışını (veya Apple tarzı geçmiş yükleme ekranını) ortalanmış ferah sütunda çizer.
+/// Dolu sohbet akışını (veya Apple tarzı geçmiş yükleme ekranını) ortalanmış ferah sütunda,
+/// 3 aşamalı sıralı geçiş koreografisi, frenlemeli otomatik kaydırma ve iMessage tarzı yaylı
+/// balon fiziği ile çizer.
 #[allow(clippy::too_many_arguments)]
 pub fn render_chat_view(
     ui: &mut Ui,
@@ -106,8 +110,12 @@ pub fn render_chat_view(
     gemini_logo: Option<&TextureHandle>,
     max_column_width: f32,
     lightbox_open: bool,
-    transition_opacity: f32,
-    transition_slide_y: f32,
+    choreography: &ChatTransitionChoreography,
+    auto_scroll: &mut DeceleratingAutoScroll,
+    snapped_auto_scroll_y: Option<f32>,
+    bubble_springs: &mut BubbleSpringField,
+    dt: f32,
+    reduce_motion: bool,
     lang: Lang,
     theme_mode: ThemeMode,
     colors: &Md3Colors,
@@ -117,6 +125,9 @@ pub fn render_chat_view(
     let avail_w = ui.available_width();
     let content_width = (avail_w - 48.0).clamp(320.0, max_column_width);
     let side_margin = ((avail_w - content_width) * 0.5).max(16.0);
+    let feed_viewport_rect = ui.available_rect_before_wrap();
+
+    bubble_springs.reset_for_conversation(&chat.active_conversation_id);
 
     let (is_history_loading, has_load_error) = {
         let conv = chat.active_conversation();
@@ -126,128 +137,199 @@ pub fn render_chat_view(
         )
     };
 
+    // Kullanıcı müdahalesi kontrolü: tekerlek, dokunma/sürükleme veya klavye kaydırması
+    // algılandığı an frenlemeli otomatik kaydırmayı iptal et; asla kullanıcıyla savaşma.
+    if !lightbox_open && auto_scroll.is_active() {
+        let user_scrolled_wheel = ui.input(|i| {
+            i.smooth_scroll_delta.y.abs() > 0.1
+                || i.raw
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+        });
+        let user_dragged_or_touched = ui.input(|i| {
+            i.pointer.any_down()
+                && i.pointer
+                    .interact_pos()
+                    .map(|p| feed_viewport_rect.contains(p))
+                    .unwrap_or(false)
+        });
+        let user_key_scrolled = !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|i| {
+                i.key_pressed(Key::PageUp)
+                    || i.key_pressed(Key::PageDown)
+                    || i.key_pressed(Key::Home)
+                    || i.key_pressed(Key::End)
+                    || i.key_pressed(Key::ArrowUp)
+                    || i.key_pressed(Key::ArrowDown)
+            });
+        if user_scrolled_wheel || user_dragged_or_touched || user_key_scrolled {
+            auto_scroll.cancel();
+            chat.stick_to_bottom = false;
+        }
+    }
+
+    let auto_scroll_running = !is_history_loading && !has_load_error && auto_scroll.is_active();
     let scroll_to_bottom = !is_history_loading
         && !has_load_error
+        && !auto_scroll_running
+        && snapped_auto_scroll_y.is_none()
         && (chat.scroll_to_bottom_requested || (chat.stick_to_bottom && chat.is_generating()));
     chat.scroll_to_bottom_requested = false;
 
-    let scroll = ScrollArea::new([false, !lightbox_open])
+    let mut scroll = ScrollArea::new([false, !lightbox_open])
         .id_salt(("chat_feed_scroll", &chat.active_conversation_id))
         .auto_shrink([false, false])
-        .stick_to_bottom(chat.stick_to_bottom && !is_history_loading && !has_load_error);
+        .stick_to_bottom(
+            chat.stick_to_bottom
+                && !is_history_loading
+                && !has_load_error
+                && !auto_scroll_running,
+        );
 
-    let scroll_out = scroll.show_viewport(ui, |ui, viewport| {
-        ui.set_min_width(avail_w);
-        if transition_opacity < 0.999 {
-            ui.multiply_opacity(transition_opacity);
+    if auto_scroll_running {
+        if let Some(target_offset_y) = auto_scroll.active_offset_y() {
+            scroll = scroll.vertical_scroll_offset(target_offset_y);
         }
-        let origin_y = ui.cursor().top();
-        ui.add_space(22.0 + transition_slide_y.max(0.0));
-
-        let active_elapsed = chat.active_stream.as_ref().map(|s| s.elapsed_secs());
-
-        if is_history_loading {
-            ui.horizontal(|ui| {
-                ui.add_space(side_margin);
-                ui.vertical(|ui| {
-                    ui.set_width(content_width);
-                    render_history_loading_skeleton(
-                        ui,
-                        content_width,
-                        gemini_logo,
-                        lang,
-                        theme_mode,
-                        colors,
-                        typo,
-                    );
-                });
-            });
-            return;
+    } else if !is_history_loading && !has_load_error {
+        if let Some(final_snapped_y) = snapped_auto_scroll_y {
+            scroll = scroll.vertical_scroll_offset(final_snapped_y);
+            chat.stick_to_bottom = true;
         }
+    }
 
-        if has_load_error {
-            let err_text = chat
-                .active_conversation()
-                .load_error
-                .clone()
-                .unwrap_or_default();
-            ui.horizontal(|ui| {
-                ui.add_space(side_margin);
-                ui.vertical(|ui| {
-                    ui.set_width(content_width);
-                    render_history_load_error(ui, &err_text, lang, colors, typo, &mut actions);
-                });
-            });
-            return;
-        }
+    let container_opacity = choreography.container_opacity();
+    let simple_slide_dy = choreography.simple_slide_y_px().max(0.0);
+    let use_simple_slide_layer = simple_slide_dy > 0.5 && !choreography.is_staggering();
+    let parent_layer = ui.layer_id();
+    let feed_layer = egui::LayerId::new(
+        parent_layer.order,
+        ui.make_persistent_id("chat_feed_transition_layer"),
+    );
+    let hide_for_initial_measure = auto_scroll_running && auto_scroll.is_armed();
+    let mut visible_msg_ids: Vec<String> = Vec::with_capacity(12);
 
-        let overscan = 420.0;
-        let vis_top = viewport.top() - overscan;
-        let vis_bot = viewport.bottom() + overscan;
-
-        let conv = chat.active_conversation_mut();
-        for msg in &mut conv.messages {
-            let msg_top = ui.cursor().top() - origin_y;
-            let is_settled = msg.status == MessageStatus::Complete
-                && msg.reveal_head.is_none()
-                && !msg.entrance.is_moving()
-                && !msg
-                    .attachments
-                    .iter()
-                    .any(|id| registry.get(*id).map(|a| a.is_loading()).unwrap_or(false));
-
-            // Uzun sohbetlerde görünür pencerenin dışındaki sabitlenmiş mesajların ağır
-            // Markdown/widget düzenini atla; ölçülmüş kesin yüksekliği koruyarak 0 sıçrama sağla.
-            if is_settled {
-                if let Some((cached_w, cached_h)) = msg.cached_layout_height {
-                    if (cached_w - content_width).abs() <= 2.0
-                        && cached_h > 4.0
-                        && (msg_top + cached_h < vis_top || msg_top > vis_bot)
-                    {
-                        ui.allocate_space(Vec2::new(avail_w, cached_h));
-                        ui.add_space(26.0);
-                        continue;
+    let scroll_out = if use_simple_slide_layer {
+        ui.ctx().set_sublayer(parent_layer, feed_layer);
+        let pre_clip = Rect::from_min_max(
+            pos2(
+                feed_viewport_rect.min.x,
+                feed_viewport_rect.min.y - simple_slide_dy,
+            ),
+            pos2(
+                feed_viewport_rect.max.x,
+                feed_viewport_rect.max.y - simple_slide_dy,
+            ),
+        );
+        let out = ui
+            .scope_builder(egui::UiBuilder::new().layer_id(feed_layer), |ui| {
+                ui.set_clip_rect(pre_clip);
+                scroll.show_viewport(ui, |ui, viewport| {
+                    ui.set_min_width(avail_w);
+                    if container_opacity < 0.999 {
+                        ui.multiply_opacity(container_opacity);
                     }
-                }
-            }
-
-            let before_y = ui.cursor().top();
-            ui.horizontal(|ui| {
-                ui.add_space(side_margin);
-                ui.vertical(|ui| {
-                    ui.set_width(content_width);
-                    render_message_turn(
+                    let origin_y = ui.cursor().top();
+                    ui.add_space(22.0);
+                    render_chat_feed_contents(
                         ui,
-                        msg,
-                        content_width,
-                        active_elapsed,
+                        chat,
                         registry,
                         luma_veil,
                         has_wgpu_pipeline,
                         md_cache,
                         gemini_logo,
+                        avail_w,
+                        content_width,
+                        side_margin,
+                        origin_y,
+                        viewport,
+                        is_history_loading,
+                        has_load_error,
+                        scroll_to_bottom,
+                        choreography,
+                        bubble_springs,
+                        hide_for_initial_measure,
+                        &mut visible_msg_ids,
                         lang,
                         theme_mode,
                         colors,
                         typo,
                         &mut actions,
                     );
-                });
-            });
-            let measured_h = (ui.cursor().top() - before_y).max(0.0);
-            if is_settled && measured_h > 4.0 {
-                msg.cached_layout_height = Some((content_width, measured_h));
+                })
+            })
+            .inner;
+        ui.ctx().transform_layer_shapes(
+            feed_layer,
+            egui::emath::TSTransform::from_translation(Vec2::new(0.0, simple_slide_dy)),
+        );
+        out
+    } else {
+        scroll.show_viewport(ui, |ui, viewport| {
+            ui.set_min_width(avail_w);
+            if container_opacity < 0.999 {
+                ui.multiply_opacity(container_opacity);
             }
-            ui.add_space(26.0);
+            let origin_y = ui.cursor().top();
+            ui.add_space(22.0);
+            render_chat_feed_contents(
+                ui,
+                chat,
+                registry,
+                luma_veil,
+                has_wgpu_pipeline,
+                md_cache,
+                gemini_logo,
+                avail_w,
+                content_width,
+                side_margin,
+                origin_y,
+                viewport,
+                is_history_loading,
+                has_load_error,
+                scroll_to_bottom,
+                choreography,
+                bubble_springs,
+                hide_for_initial_measure,
+                &mut visible_msg_ids,
+                lang,
+                theme_mode,
+                colors,
+                typo,
+                &mut actions,
+            );
+        })
+    };
+
+    if !is_history_loading && !has_load_error {
+        if auto_scroll.is_armed() {
+            auto_scroll.initialize_from_layout(
+                scroll_out.state.clamped_offset().y,
+                scroll_out.content_size.y,
+                scroll_out.inner_rect.height(),
+            );
+        } else if auto_scroll.is_active() {
+            auto_scroll.sync_target_bottom(scroll_out.content_size.y, scroll_out.inner_rect.height());
+            if auto_scroll.check_external_override(scroll_out.state.clamped_offset().y) {
+                chat.stick_to_bottom = false;
+            }
         }
 
-        ui.add_space(24.0);
-        if scroll_to_bottom {
-            ui.scroll_to_cursor(Some(Align::BOTTOM));
+        // Apple iMessage tarzı yaylı balon fiziğini hem manuel kaydırma hem frenlemeli
+        // otomatik kaydırma ivmesiyle görünür mesaj balonları için ilerlet.
+        if !choreography.is_exiting() && !hide_for_initial_measure {
+            bubble_springs.step_scroll_and_springs(
+                dt,
+                scroll_out.state.clamped_offset().y,
+                &visible_msg_ids,
+                26.0,
+                reduce_motion,
+            );
         }
-    });
+    }
 
-    if !lightbox_open && !is_history_loading && !has_load_error {
+    if !lightbox_open && !is_history_loading && !has_load_error && !auto_scroll.is_active() {
         let max_offset = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
         let distance_from_bottom = max_offset - scroll_out.state.clamped_offset().y;
         if ui.input(|i| i.smooth_scroll_delta.y > 0.0) && distance_from_bottom > 48.0 {
@@ -258,6 +340,217 @@ pub fn render_chat_view(
     }
 
     actions
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_chat_feed_contents(
+    ui: &mut Ui,
+    chat: &mut ChatState,
+    registry: &AttachmentRegistry,
+    luma_veil: &LumaVeilController,
+    has_wgpu_pipeline: bool,
+    md_cache: &MarkdownRenderCache,
+    gemini_logo: Option<&TextureHandle>,
+    avail_w: f32,
+    content_width: f32,
+    side_margin: f32,
+    origin_y: f32,
+    viewport: Rect,
+    is_history_loading: bool,
+    has_load_error: bool,
+    scroll_to_bottom: bool,
+    choreography: &ChatTransitionChoreography,
+    bubble_springs: &BubbleSpringField,
+    hide_for_initial_measure: bool,
+    visible_msg_ids: &mut Vec<String>,
+    lang: Lang,
+    theme_mode: ThemeMode,
+    colors: &Md3Colors,
+    typo: Md3Typography,
+    actions: &mut Vec<ChatViewAction>,
+) {
+    let active_elapsed = chat.active_stream.as_ref().map(|s| s.elapsed_secs());
+
+    if is_history_loading {
+        ui.horizontal(|ui| {
+            ui.add_space(side_margin);
+            ui.vertical(|ui| {
+                ui.set_width(content_width);
+                render_history_loading_skeleton(
+                    ui,
+                    content_width,
+                    gemini_logo,
+                    lang,
+                    theme_mode,
+                    colors,
+                    typo,
+                );
+            });
+        });
+        return;
+    }
+
+    if has_load_error {
+        let err_text = chat
+            .active_conversation()
+            .load_error
+            .clone()
+            .unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.add_space(side_margin);
+            ui.vertical(|ui| {
+                ui.set_width(content_width);
+                render_history_load_error(ui, &err_text, lang, colors, typo, actions);
+            });
+        });
+        return;
+    }
+
+    let overscan = 420.0;
+    let vis_top = viewport.top() - overscan;
+    let vis_bot = viewport.bottom() + overscan;
+    let is_staggering = choreography.is_staggering();
+    let scroll_clip = ui.clip_rect();
+    let parent_layer = ui.layer_id();
+    let mut visible_wave_idx = 0usize;
+
+    let conv = chat.active_conversation_mut();
+    for msg in &mut conv.messages {
+        let msg_top = ui.cursor().top() - origin_y;
+        let is_settled = msg.status == MessageStatus::Complete
+            && !msg.stream_fade.is_active()
+            && !msg.entrance.is_moving()
+            && !msg
+                .attachments
+                .iter()
+                .any(|id| registry.get(*id).map(|a| a.is_loading()).unwrap_or(false));
+
+        // Uzun sohbetlerde görünür pencerenin dışındaki sabitlenmiş mesajların ağır
+        // Markdown/widget düzenini atla; ölçülmüş kesin yüksekliği koruyarak 0 sıçrama sağla.
+        if is_settled {
+            if let Some((cached_w, cached_h)) = msg.cached_layout_height {
+                if (cached_w - content_width).abs() <= 2.0
+                    && cached_h > 4.0
+                    && (msg_top + cached_h < vis_top || msg_top > vis_bot)
+                {
+                    ui.allocate_space(Vec2::new(avail_w, cached_h));
+                    ui.add_space(26.0);
+                    continue;
+                }
+            }
+        }
+
+        // Aşama 2 + iMessage Yay Fiziği: Yalnızca görünür alandaki (viewport) mesaj balonlarına
+        // kademeli dalga ve kaydırma/sekme yay ofseti uygula (tam piksel yuvarlanmış, 0 font ölçekleme).
+        let est_h = msg
+            .cached_layout_height
+            .map(|(_, h)| h)
+            .unwrap_or(110.0);
+        let in_visible_viewport =
+            msg_top + est_h >= viewport.top() - 24.0 && msg_top <= viewport.bottom() + 24.0;
+
+        if in_visible_viewport {
+            visible_msg_ids.push(msg.id.clone());
+        }
+
+        let (stagger_opacity, stagger_dy) = if hide_for_initial_measure {
+            (0.0, 12.0)
+        } else if is_staggering && in_visible_viewport {
+            let idx = visible_wave_idx;
+            visible_wave_idx = visible_wave_idx.saturating_add(1);
+            choreography.message_stagger_state(idx)
+        } else {
+            (1.0, 0.0)
+        };
+
+        let spring_dy = if in_visible_viewport && !hide_for_initial_measure {
+            bubble_springs.offset_for(&msg.id)
+        } else {
+            0.0
+        };
+        let total_dy = (stagger_dy + spring_dy).round();
+
+        let before_y = ui.cursor().top();
+        if total_dy.abs() >= 1.0 && stagger_opacity > 0.001 {
+            let msg_layer = egui::LayerId::new(
+                parent_layer.order,
+                ui.make_persistent_id(("msg_motion_layer", &msg.id)),
+            );
+            ui.ctx().set_sublayer(parent_layer, msg_layer);
+            let pre_clip = scroll_clip.translate(Vec2::new(0.0, -total_dy));
+            ui.scope_builder(egui::UiBuilder::new().layer_id(msg_layer), |ui| {
+                ui.set_clip_rect(pre_clip);
+                if stagger_opacity < 0.999 {
+                    ui.multiply_opacity(stagger_opacity);
+                }
+                ui.horizontal(|ui| {
+                    ui.add_space(side_margin);
+                    ui.vertical(|ui| {
+                        ui.set_width(content_width);
+                        render_message_turn(
+                            ui,
+                            msg,
+                            content_width,
+                            active_elapsed,
+                            registry,
+                            luma_veil,
+                            has_wgpu_pipeline,
+                            md_cache,
+                            gemini_logo,
+                            lang,
+                            theme_mode,
+                            colors,
+                            typo,
+                            actions,
+                        );
+                    });
+                });
+            });
+            ui.ctx().transform_layer_shapes(
+                msg_layer,
+                egui::emath::TSTransform::from_translation(Vec2::new(0.0, total_dy)),
+            );
+        } else {
+            ui.scope(|ui| {
+                if stagger_opacity < 0.999 {
+                    ui.multiply_opacity(stagger_opacity);
+                }
+                ui.horizontal(|ui| {
+                    ui.add_space(side_margin);
+                    ui.vertical(|ui| {
+                        ui.set_width(content_width);
+                        render_message_turn(
+                            ui,
+                            msg,
+                            content_width,
+                            active_elapsed,
+                            registry,
+                            luma_veil,
+                            has_wgpu_pipeline,
+                            md_cache,
+                            gemini_logo,
+                            lang,
+                            theme_mode,
+                            colors,
+                            typo,
+                            actions,
+                        );
+                    });
+                });
+            });
+        }
+
+        let measured_h = (ui.cursor().top() - before_y).max(0.0);
+        if is_settled && measured_h > 4.0 {
+            msg.cached_layout_height = Some((content_width, measured_h));
+        }
+        ui.add_space(26.0);
+    }
+
+    ui.add_space(24.0);
+    if scroll_to_bottom {
+        ui.scroll_to_cursor(Some(Align::BOTTOM));
+    }
 }
 
 /// İpeksi çapraz ışık dalgalı (silky diagonal shimmer) Apple kalitesinde iskelet kartı çizer.
@@ -549,12 +842,10 @@ fn render_message_turn(
 ) {
     let ent_t = msg.entrance.value.clamp(0.0, 1.0);
     let ent_eased = 1.0 - (1.0 - ent_t).powi(3);
-    let slide_pad = ((1.0 - ent_eased) * 10.0).max(0.0);
-    if slide_pad > 0.2 {
-        ui.add_space(slide_pad);
-    }
+    // Dikey giriş sekmesi artık sıfır layout sıçramasıyla BubbleSpringField alt katmanında
+    // yürütülür; burada yalnızca yumuşak opaklık girişi uygulanır.
     if ent_eased < 0.995 {
-        ui.multiply_opacity(0.22 + 0.78 * ent_eased);
+        ui.multiply_opacity(0.18 + 0.82 * ent_eased);
     }
 
     match msg.role {
@@ -696,6 +987,7 @@ fn render_message_turn(
                     }
 
                     if !msg.blocks().is_empty() {
+                        let stream_fade = msg.stream_fade.is_active().then_some(&msg.stream_fade);
                         let md_actions = render_markdown_blocks(
                             ui,
                             &msg.id,
@@ -704,9 +996,8 @@ fn render_message_turn(
                             colors,
                             typo,
                             md_cache,
-                            matches!(msg.status, MessageStatus::Streaming)
-                                || (msg.reveal_head.is_some() && !msg.raw_content().is_empty()),
-                            msg.reveal_head,
+                            matches!(msg.status, MessageStatus::Streaming),
+                            stream_fade,
                         );
                         for act in md_actions {
                             actions.push(ChatViewAction::Markdown(act));

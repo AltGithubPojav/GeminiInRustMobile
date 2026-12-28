@@ -112,9 +112,11 @@ fn ease_out_cubic(t: f32) -> f32 {
 
 pub struct ComposerRenderResult {
     pub actions: Vec<ComposerAction>,
-    pub focused_or_hovered: bool,
-    /// Yazma kutusunun dikey merkez koordinatı (mavi arka plan ışığını tam arkasına hizalamak için).
-    pub card_center_y: f32,
+    pub focused: bool,
+    pub hovered: bool,
+    pub text_changed: bool,
+    /// Yazma kutusunun kesin ekran dikdörtgeni (mavi arka plan ışığı ve yumuşak geçiş hizalaması için).
+    pub card_rect: Rect,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -137,8 +139,10 @@ pub fn render_composer(
     typo: Md3Typography,
 ) -> ComposerRenderResult {
     let mut actions = Vec::new();
-    let mut focused_or_hovered = false;
-    let mut card_center_y = ui.cursor().top() + 52.0;
+    let mut focused = false;
+    let mut hovered = false;
+    let mut text_changed = false;
+    let mut card_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(320.0, 104.0));
 
     let available_w = ui.available_width();
     let composer_width = (available_w - 40.0).clamp(320.0, max_column_width.min(820.0));
@@ -150,9 +154,20 @@ pub fn render_composer(
         ui.vertical(|ui| {
             ui.set_width(composer_width);
 
+            // LumaVeil canlı parladığında alttaki statik gri kenarlığı yumuşat ki renkler tertemiz parlasın
+            let glow_blend = (luma_veil.energy() / 0.85).clamp(0.0, 1.0);
+            let static_border_alpha =
+                ((colors.outline_variant.a() as f32) * (1.0 - 0.72 * glow_blend)).round() as u8;
+            let border_color = Color32::from_rgba_unmultiplied(
+                colors.outline_variant.r(),
+                colors.outline_variant.g(),
+                colors.outline_variant.b(),
+                static_border_alpha,
+            );
+
             let frame_resp = Frame::new()
                 .fill(colors.surface_container)
-                .stroke(Stroke::new(1.0, colors.outline_variant))
+                .stroke(Stroke::new(1.0, border_color))
                 .corner_radius(CornerRadius::same(26))
                 .shadow(egui::Shadow::NONE)
                 .inner_margin(Margin {
@@ -197,8 +212,14 @@ pub fn render_composer(
                         ui_state.request_focus = false;
                     }
 
-                    if edit_resp.has_focus() || edit_resp.hovered() {
-                        focused_or_hovered = true;
+                    if edit_resp.has_focus() {
+                        focused = true;
+                    }
+                    if edit_resp.hovered() {
+                        hovered = true;
+                    }
+                    if edit_resp.changed() {
+                        text_changed = true;
                     }
 
                     if edit_resp.has_focus() && send_on_enter && !is_generating {
@@ -447,9 +468,9 @@ pub fn render_composer(
                     });
                 });
 
-            card_center_y = frame_resp.response.rect.center().y;
+            card_rect = frame_resp.response.rect;
             if frame_resp.response.hovered() {
-                focused_or_hovered = true;
+                hovered = true;
             }
 
             let halo_rect = frame_resp.response.rect.expand(COMPOSER_HALO_PAD);
@@ -469,8 +490,10 @@ pub fn render_composer(
 
     ComposerRenderResult {
         actions,
-        focused_or_hovered,
-        card_center_y,
+        focused,
+        hovered,
+        text_changed,
+        card_rect,
     }
 }
 
