@@ -7,7 +7,7 @@ A fast, lightweight, privacy-focused **Google Gemini** desktop client for Window
 [![Release](https://img.shields.io/github/v/release/MICA-IR/GeminiInRust?style=flat-square)](https://github.com/MICA-IR/GeminiInRust/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square)](https://github.com/MICA-IR/GeminiInRust/releases)
-[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scan_Report-394EFF?style=flat-square&logo=virustotal&logoColor=white)](https://www.virustotal.com/gui/file/dd25b9dd58c9c09dab1bfae202e0ec056f01bc69664b364bde2adae71815ee04)
+[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scan_Report-394EFF?style=flat-square&logo=virustotal&logoColor=white)]([https://www.virustotal.com/gui/file/dd25b9dd58c9c09dab1bfae202e0ec056f01bc69664b364bde2adae71815ee04](https://www.virustotal.com/gui/file/cbbd4d4d60efa832722852456d41e7c40fa586c9d9968e22eef695715ff8a578))
 
 ---
 
