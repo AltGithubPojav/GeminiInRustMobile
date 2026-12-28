@@ -21,7 +21,8 @@ use crate::ui::composer::{
     ComposerUiState, ModelsUiStatus,
 };
 use crate::ui::luma_veil::{
-    init_gpu_pipeline, LumaVeilController, LumaVeilMode, WelcomeGlowController,
+    init_gpu_pipeline, inspect_gpu_backend, GpuBackendInfo, LumaVeilController, LumaVeilMode,
+    WelcomeGlowController,
 };
 use crate::ui::markdown::{MarkdownAction, MarkdownRenderCache};
 use crate::ui::sidebar::{render_sidebar, SidebarAction, SidebarUiState};
@@ -133,6 +134,8 @@ pub struct GeminiDesktopApp {
     bridge_status: BridgeStatus,
     auth_window_visible: bool,
     synced_cookie_count: usize,
+    last_chat_nav_at: Option<Instant>,
+    pending_auth_loss: Option<(Instant, bool)>,
     media_loader: MediaLoader,
 
     // Canlı kullanıcı profili & teyitli dinamik model / düşünme düzeyi durumu
@@ -158,6 +161,7 @@ pub struct GeminiDesktopApp {
 
     // Sabit açık LumaVeil GPU shader, dithered mavi karşılama arka planı, Apple geçişi ve 0 FPS idle yöneticisi
     has_wgpu_pipeline: bool,
+    gpu_info: GpuBackendInfo,
     luma_veil: LumaVeilController,
     welcome_glow: WelcomeGlowController,
     welcome_composer_center_y: f32,
@@ -192,6 +196,12 @@ impl GeminiDesktopApp {
             settings.high_contrast,
         );
         let has_wgpu_pipeline = init_gpu_pipeline(cc.wgpu_render_state.as_ref());
+        let gpu_info = inspect_gpu_backend(cc.wgpu_render_state.as_ref());
+        tracing::info!(
+            "GPU çizim motoru: {} (donanım hızlandırma: {})",
+            gpu_info.summary(),
+            gpu_info.hardware_accelerated
+        );
 
         // Resmi SVG'den 4x supersampled pürüzsüz UI logosu + 64×64 / 32×32 Win32 pencere ve tepsi ikonları
         let gemini_logo = load_gemini_logo_texture(&cc.egui_ctx);
@@ -248,7 +258,8 @@ impl GeminiDesktopApp {
         } else {
             0.0
         };
-        let mut sidebar_spring = SpringValue::md3_emphasized(initial_sidebar);
+        let mut sidebar_spring = SpringValue::new(initial_sidebar, 290.0, 32.0);
+        sidebar_spring.epsilon = 0.25;
         sidebar_spring.snap(initial_sidebar);
 
         let active_model_name = settings.selected_model_name.clone();
@@ -278,6 +289,8 @@ impl GeminiDesktopApp {
             bridge_status: BridgeStatus::Starting,
             auth_window_visible: false,
             synced_cookie_count: 0,
+            last_chat_nav_at: None,
+            pending_auth_loss: None,
             media_loader,
             user_profile: None,
             avatar_attachment_id: None,
@@ -297,6 +310,7 @@ impl GeminiDesktopApp {
             sidebar_ui: SidebarUiState::default(),
             composer_ui: ComposerUiState::default(),
             has_wgpu_pipeline,
+            gpu_info,
             luma_veil: LumaVeilController::new(),
             welcome_glow: WelcomeGlowController::new(),
             welcome_composer_center_y: 0.54,
@@ -618,6 +632,52 @@ impl GeminiDesktopApp {
         self.show_toast(toast_msg, false);
     }
 
+    /// Etkin sohbetteki boşaltılmış görselleri geri yükler ve silinmiş/eski sohbetlerin
+    /// kullanılmayan GPU dokularını (LRU, en fazla 24 etkin olmayan doku) temizler.
+    fn prune_and_restore_textures(&mut self) {
+        let active_ids: Vec<AttachmentId> = self
+            .chat
+            .active_conversation()
+            .messages
+            .iter()
+            .flat_map(|m| m.attachments.iter().copied())
+            .collect();
+
+        for (id, source) in self.attachments.restore_evicted(&active_ids) {
+            self.media_loader.enqueue(id, source);
+        }
+
+        let mut protected = std::collections::HashSet::with_capacity(active_ids.len() + 8);
+        for id in &active_ids {
+            protected.insert(*id);
+            self.attachments.touch(*id);
+        }
+        for id in &self.chat.composer_attachments {
+            protected.insert(*id);
+        }
+        if let Some(lb) = &self.lightbox {
+            for id in &lb.attachments {
+                protected.insert(*id);
+            }
+        }
+        if let Some(av_id) = self.avatar_attachment_id {
+            protected.insert(av_id);
+        }
+
+        let mut referenced = protected.clone();
+        for conv in &self.chat.conversations {
+            for msg in &conv.messages {
+                for id in &msg.attachments {
+                    referenced.insert(*id);
+                }
+            }
+        }
+
+        let _ = self
+            .attachments
+            .evict_unused_textures(&referenced, &protected, 24);
+    }
+
     fn attach_incoming_images(&mut self, message_id: &str, images: Vec<(String, String)>) {
         for (alt, url) in images {
             if url.trim().is_empty() {
@@ -738,7 +798,41 @@ impl GeminiDesktopApp {
     fn drain_all_background_events(&mut self, ctx: &egui::Context) {
         for evt in self.bridge.drain_events() {
             match evt {
+                BridgeEvent::AuthRedirectRequired => {
+                    self.pending_auth_loss = None;
+                    let prev = std::mem::replace(
+                        &mut self.bridge_status,
+                        BridgeStatus::AuthRequired,
+                    );
+                    if prev != BridgeStatus::AuthRequired {
+                        self.models_sync_state = ModelsSyncState::Idle;
+                        self.show_toast(t(self.lang, TextKey::ToastAuthRequired), false);
+                    }
+                }
                 BridgeEvent::StatusChanged(status) => {
+                    if matches!(status, BridgeStatus::Authenticated) {
+                        self.pending_auth_loss = None;
+                    }
+                    // Oturum zaten doğrulanmışken sohbet değiştirme / SPA yüklemesi sırasında
+                    // gelebilecek yumuşak `AuthRequired` bildirimini anında gösterme; 2.8 sn doğrula.
+                    if matches!(status, BridgeStatus::AuthRequired)
+                        && matches!(self.bridge_status, BridgeStatus::Authenticated)
+                    {
+                        let in_chat_transition = self.chat.active_load.is_some()
+                            || self
+                                .last_chat_nav_at
+                                .map(|t| {
+                                    t.elapsed()
+                                        < crate::backend::webview_bridge::AUTH_LOSS_CONFIRM_DURATION
+                                })
+                                .unwrap_or(false);
+                        if in_chat_transition {
+                            self.pending_auth_loss
+                                .get_or_insert((Instant::now(), false));
+                            continue;
+                        }
+                    }
+
                     let prev = std::mem::replace(&mut self.bridge_status, status.clone());
                     if prev != status {
                         match &status {
@@ -749,6 +843,7 @@ impl GeminiDesktopApp {
                                 self.bridge.send(BridgeCommand::RefreshModels);
                             }
                             BridgeStatus::AuthRequired => {
+                                self.pending_auth_loss = None;
                                 self.models_sync_state = ModelsSyncState::Idle;
                                 self.show_toast(t(self.lang, TextKey::ToastAuthRequired), false);
                             }
@@ -783,6 +878,7 @@ impl GeminiDesktopApp {
                     remote_id,
                     remote_title,
                 } => {
+                    self.pending_auth_loss = None;
                     if let Some(rid) = remote_id {
                         self.chat
                             .reconcile_turn_remote(turn_id, &rid, remote_title.as_deref());
@@ -824,8 +920,13 @@ impl GeminiDesktopApp {
                     self.chat.fail_active_stream(turn_id, reason);
                 }
                 BridgeEvent::ConversationsSynced { items, has_more } => {
+                    if !items.is_empty() {
+                        self.pending_auth_loss = None;
+                    }
                     self.chat.merge_remote_conversations(items);
-                    self.chat.has_more_conversations = has_more;
+                    if !self.chat.loading_more_conversations {
+                        self.chat.has_more_conversations = has_more;
+                    }
                     self.save_history();
                 }
                 BridgeEvent::ConversationsPageLoaded {
@@ -849,6 +950,7 @@ impl GeminiDesktopApp {
                     title,
                     turns,
                 } => {
+                    self.pending_auth_loss = None;
                     if let Some(outcome) =
                         self.chat
                             .accept_loaded_conversation(request_id, &remote_id, title, turns)
@@ -859,7 +961,10 @@ impl GeminiDesktopApp {
                         if outcome.had_loading_screen {
                             self.view_transition.restart();
                         }
-                        self.save_history();
+                        if outcome.content_changed || outcome.had_loading_screen {
+                            self.save_history();
+                        }
+                        self.prune_and_restore_textures();
                     }
                 }
                 BridgeEvent::ConversationLoadFailed {
@@ -1042,6 +1147,9 @@ impl GeminiDesktopApp {
                 BridgeEvent::SignedOut => {
                     // Tam çıkış temizliği: RAM çerez kasası (zeroize), bellek içi sohbetler,
                     // diskteki şifreli geçmiş, medya önbelleği ve hata günlükleri temizlenir.
+                    self.pending_auth_loss = None;
+                    self.last_chat_nav_at = None;
+                    self.bridge_status = BridgeStatus::AuthRequired;
                     self.cookie_vault.clear();
                     self.chat.clear_all_conversations();
                     self.attachments = AttachmentRegistry::new();
@@ -2534,10 +2642,20 @@ impl GeminiDesktopApp {
                 self.colors.on_surface,
             ));
             ui.add_space(6.0);
-            let gpu_label = if self.has_wgpu_pipeline {
-                t(lang, TextKey::GpuWgpuHardware)
+            let gpu_summary = if self.has_wgpu_pipeline && self.gpu_info.hardware_accelerated {
+                if self.gpu_info.adapter_name.is_empty() {
+                    t(lang, TextKey::GpuWgpuHardware).to_owned()
+                } else {
+                    format!(
+                        "{} · {}",
+                        t(lang, TextKey::GpuWgpuHardware),
+                        self.gpu_info.summary()
+                    )
+                }
+            } else if self.has_wgpu_pipeline {
+                self.gpu_info.summary()
             } else {
-                t(lang, TextKey::GpuProceduralMesh)
+                t(lang, TextKey::GpuProceduralMesh).to_owned()
             };
             ui.add(
                 egui::Label::new(self.typo.text(
@@ -2545,7 +2663,7 @@ impl GeminiDesktopApp {
                     fmt_app_security_summary(
                         lang,
                         env!("CARGO_PKG_VERSION"),
-                        gpu_label,
+                        &gpu_summary,
                         self.synced_cookie_count,
                     ),
                     self.colors.on_surface_muted,
@@ -2730,6 +2848,7 @@ impl eframe::App for GeminiDesktopApp {
             self.chat
                 .step_deleting_animations(dt, self.settings.reduce_motion);
         if any_deleted {
+            self.prune_and_restore_textures();
             self.save_history();
         }
 
@@ -2739,6 +2858,8 @@ impl eframe::App for GeminiDesktopApp {
         {
             let active_id = self.chat.active_conversation_id.clone();
             if let Some((request_id, remote_id)) = self.chat.begin_select_conversation(&active_id) {
+                self.last_chat_nav_at = Some(Instant::now());
+                self.pending_auth_loss = None;
                 self.bridge.send(BridgeCommand::SelectConversation {
                     request_id,
                     remote_id,
@@ -2747,10 +2868,33 @@ impl eframe::App for GeminiDesktopApp {
             }
         }
 
+        // Ertelenmiş yumuşak oturum kaybı doğrulaması: geçiş/yükleme bittikten sonra da
+        // kesintisiz >= 2.8 sn doğrulanırsa AuthRequired durumuna geç.
+        if let Some((since, ref mut rechecked)) = self.pending_auth_loss {
+            if self.chat.active_load.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            } else if since.elapsed() >= Duration::from_millis(1400) && !*rechecked {
+                *rechecked = true;
+                self.bridge.send(BridgeCommand::SyncAll);
+                ctx.request_repaint_after(Duration::from_millis(250));
+            } else if since.elapsed()
+                >= crate::backend::webview_bridge::AUTH_LOSS_CONFIRM_DURATION
+            {
+                self.pending_auth_loss = None;
+                if self.bridge_status != BridgeStatus::AuthRequired {
+                    self.bridge_status = BridgeStatus::AuthRequired;
+                    self.models_sync_state = ModelsSyncState::Idle;
+                    self.show_toast(t(self.lang, TextKey::ToastAuthRequired), false);
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+
         // Geçmiş sohbet yüklemesi, sayfalama ve model/düşünme teyidi zaman aşımı korumaları
         if let Some((new_req_id, rid, force_navigate)) = self
             .chat
-            .check_load_timeout(6.5, t(self.lang, TextKey::HistoryTimeoutError))
+            .check_load_timeout(5.5, t(self.lang, TextKey::HistoryTimeoutError))
         {
             self.bridge.send(BridgeCommand::SelectConversation {
                 request_id: new_req_id,
@@ -2758,7 +2902,7 @@ impl eframe::App for GeminiDesktopApp {
                 force_navigate,
             });
         }
-        self.chat.check_load_more_timeout(8.0);
+        self.chat.check_load_more_timeout(15.0);
 
         if let ModelsSyncState::Syncing(started) = self.models_sync_state {
             if started.elapsed().as_secs_f32() >= 10.0 {
@@ -2829,7 +2973,13 @@ impl eframe::App for GeminiDesktopApp {
         let mut springs_animating = self
             .sidebar_spring
             .step(dt, self.settings.reduce_motion)
-            || deleting_animating;
+            || deleting_animating
+            || self
+                .composer_ui
+                .step_animations(dt, self.settings.reduce_motion)
+            || self
+                .sidebar_ui
+                .step_animations(dt, self.settings.reduce_motion);
         if self.view_transition.step(dt, self.settings.reduce_motion) {
             springs_animating = true;
         }
@@ -3107,12 +3257,16 @@ impl eframe::App for GeminiDesktopApp {
         for act in sidebar_actions {
             match act {
                 SidebarAction::NewChat => {
+                    self.last_chat_nav_at = Some(Instant::now());
+                    self.pending_auth_loss = None;
                     self.chat.create_new_conversation();
                     self.welcome_glow.restart();
                     self.view_transition.restart();
                     self.bridge.send(BridgeCommand::NewChat);
                 }
                 SidebarAction::SelectConversation(id) => {
+                    self.last_chat_nav_at = Some(Instant::now());
+                    self.pending_auth_loss = None;
                     self.view_transition.restart();
                     if let Some((request_id, remote_id)) = self.chat.begin_select_conversation(&id)
                     {
@@ -3122,6 +3276,7 @@ impl eframe::App for GeminiDesktopApp {
                             force_navigate: false,
                         });
                     }
+                    self.prune_and_restore_textures();
                 }
                 SidebarAction::TogglePin(id) => {
                     self.chat.toggle_pin(&id);
@@ -3304,7 +3459,9 @@ impl eframe::App for GeminiDesktopApp {
                 || is_history_loading_now,
             springs_animating: springs_animating
                 || self.view_transition.is_active()
-                || self.chat.has_deleting_conversations(),
+                || self.chat.has_deleting_conversations()
+                || self.composer_ui.is_animating()
+                || self.sidebar_ui.is_animating(),
             media_spinners_active: self.attachments.any_loading()
                 || self.chat.loading_more_conversations
                 || self.pending_model_switch.is_some()

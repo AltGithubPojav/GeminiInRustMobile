@@ -182,9 +182,9 @@ impl LumaVeilController {
         self.is_flowing = is_generating;
 
         self.target_energy = if is_generating {
-            0.90 * clamped_intensity
+            1.05 * clamped_intensity
         } else if composer_focused_or_hovered {
-            0.28 * clamped_intensity
+            0.42 * clamped_intensity
         } else {
             0.0
         };
@@ -195,7 +195,7 @@ impl LumaVeilController {
         if reduce_motion {
             self.energy = self.target_energy;
         } else if is_transitioning {
-            let speed = if diff > 0.0 { 6.5 } else { 4.0 };
+            let speed = if diff > 0.0 { 7.2 } else { 4.4 };
             let factor = 1.0 - (-speed * dt.clamp(0.0005, 0.05)).exp();
             self.energy += diff * factor;
         } else {
@@ -207,7 +207,7 @@ impl LumaVeilController {
         }
 
         if self.is_flowing && !reduce_motion {
-            self.phase = (self.phase + dt * 1.25) % (std::f32::consts::TAU * 64.0);
+            self.phase = (self.phase + dt * 1.48) % (std::f32::consts::TAU * 64.0);
         }
 
         (self.is_flowing && !reduce_motion) || is_transitioning
@@ -290,6 +290,73 @@ struct LumaVeilGpuResources {
     pipeline: wgpu::RenderPipeline,
     uniform_buffers: [wgpu::Buffer; SLOT_COUNT],
     bind_groups: [wgpu::BindGroup; SLOT_COUNT],
+}
+
+/// Aktif `wgpu` çizim motorunun donanım GPU / yazılım (CPU) durumunu ve adaptör bilgilerini taşır.
+#[derive(Debug, Clone)]
+pub struct GpuBackendInfo {
+    pub hardware_accelerated: bool,
+    pub backend_label: String,
+    pub adapter_name: String,
+    pub device_kind: String,
+}
+
+impl GpuBackendInfo {
+    pub fn summary(&self) -> String {
+        if self.adapter_name.is_empty() {
+            format!("wgpu {}", self.backend_label)
+        } else {
+            format!(
+                "wgpu {} · {} ({})",
+                self.backend_label, self.adapter_name, self.device_kind
+            )
+        }
+    }
+}
+
+/// `eframe`/`wgpu` adaptör bilgilerini okuyarak arayüzün gerçek donanım hızlandırmalı GPU'da
+/// çizildiğini (yazılım/CPU fallback'e düşmediğini) doğrular.
+pub fn inspect_gpu_backend(render_state: Option<&egui_wgpu::RenderState>) -> GpuBackendInfo {
+    let Some(state) = render_state else {
+        return GpuBackendInfo {
+            hardware_accelerated: false,
+            backend_label: "Fallback".to_owned(),
+            adapter_name: String::new(),
+            device_kind: "CPU".to_owned(),
+        };
+    };
+
+    let info = state.adapter.get_info();
+    let backend_label = match info.backend {
+        wgpu::Backend::Dx12 => "DX12",
+        wgpu::Backend::Vulkan => "Vulkan",
+        wgpu::Backend::Metal => "Metal",
+        wgpu::Backend::Gl => "OpenGL",
+        wgpu::Backend::BrowserWebGpu => "WebGPU",
+        wgpu::Backend::Noop => "Noop",
+    }
+    .to_owned();
+    let device_kind = match info.device_type {
+        wgpu::DeviceType::DiscreteGpu => "Discrete GPU",
+        wgpu::DeviceType::IntegratedGpu => "Integrated GPU",
+        wgpu::DeviceType::VirtualGpu => "Virtual GPU",
+        wgpu::DeviceType::Cpu => "CPU Software",
+        wgpu::DeviceType::Other => "GPU",
+    }
+    .to_owned();
+    let hardware_accelerated = matches!(
+        info.device_type,
+        wgpu::DeviceType::DiscreteGpu
+            | wgpu::DeviceType::IntegratedGpu
+            | wgpu::DeviceType::VirtualGpu
+    );
+
+    GpuBackendInfo {
+        hardware_accelerated,
+        backend_label,
+        adapter_name: info.name,
+        device_kind,
+    }
 }
 
 pub fn init_gpu_pipeline(render_state: Option<&egui_wgpu::RenderState>) -> bool {
@@ -540,21 +607,24 @@ fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
     return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
-fn gemini_subtle_palette(t: f32) -> vec3<f32> {
-    let c_accent = vec3<f32>(0.659, 0.780, 0.980);
-    let c_indigo = vec3<f32>(0.455, 0.580, 0.960);
-    let c_violet = vec3<f32>(0.680, 0.550, 0.940);
-    let c_cyan   = vec3<f32>(0.460, 0.820, 0.950);
+fn gemini_aurora_palette(t: f32) -> vec3<f32> {
+    let c_sapphire = vec3<f32>(0.420, 0.690, 1.000);
+    let c_indigo   = vec3<f32>(0.560, 0.560, 1.000);
+    let c_orchid   = vec3<f32>(0.780, 0.490, 0.990);
+    let c_magenta  = vec3<f32>(0.930, 0.480, 0.880);
+    let c_cyan     = vec3<f32>(0.360, 0.910, 1.000);
 
-    let x = fract(t) * 4.0;
+    let x = fract(t) * 5.0;
     if (x < 1.0) {
-        return mix(c_accent, c_indigo, smoothstep(0.0, 1.0, x));
+        return mix(c_sapphire, c_indigo, smoothstep(0.0, 1.0, x));
     } else if (x < 2.0) {
-        return mix(c_indigo, c_violet, smoothstep(0.0, 1.0, x - 1.0));
+        return mix(c_indigo, c_orchid, smoothstep(0.0, 1.0, x - 1.0));
     } else if (x < 3.0) {
-        return mix(c_violet, c_cyan, smoothstep(0.0, 1.0, x - 2.0));
+        return mix(c_orchid, c_magenta, smoothstep(0.0, 1.0, x - 2.0));
+    } else if (x < 4.0) {
+        return mix(c_magenta, c_cyan, smoothstep(0.0, 1.0, x - 3.0));
     } else {
-        return mix(c_cyan, c_accent, smoothstep(0.0, 1.0, x - 3.0));
+        return mix(c_cyan, c_sapphire, smoothstep(0.0, 1.0, x - 4.0));
     }
 }
 
@@ -563,32 +633,43 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let size = max(u.rect_size, vec2<f32>(1.0, 1.0));
     let px = in.uv * size;
 
-    // Mode 3: Orijinal Gemini "Nereden başlayalım?" pürüzsüz dithered mavi radyal arka planı
+    // Mode 3: Yeni sohbet ekranı için daha ışıltılı, derin safir + nebula aurora arka planı
     if (u.mode == 3u) {
         let aspect = size.x / size.y;
         // u.time burada yazma kutusunun dikey merkez UV koordinatını taşır
         let glow_center = vec2<f32>(0.50, u.time);
         var delta = in.uv - glow_center;
-        delta.x *= aspect * 0.76; // Yatayda yazma kutusunu saran yumuşak elips
+        delta.x *= aspect * 0.72;
 
-        // Yavaşça açılan (gentle expand) yarıçap
-        let expand = mix(0.68, 1.0, u.energy);
+        // Yavaşça açılan (gentle expand) sinematik nebula yarıçapı
+        let expand = mix(0.66, 1.0, u.energy);
         let dist = length(delta) / expand;
 
-        // Çift Gaussian: merkezde derin safir/kobalt, dışa doğru yumuşak gece laciverti
-        let core_falloff = exp(-dist * dist * 5.8);
-        let outer_falloff = exp(-dist * dist * 2.15);
+        // Çift Gaussian + asimetrik aurora lobları (premium cam/nebula derinliği)
+        let core_falloff = exp(-dist * dist * 5.2);
+        let outer_falloff = exp(-dist * dist * 1.95);
 
-        // Ekran kenarlarına yaklaşırken sıfıra pürüzsüz sönümleme
-        let edge_vignette = smoothstep(0.95, 0.25, dist);
+        let violet_delta = delta - vec2<f32>(-0.18, -0.06);
+        let violet_lobe = exp(-dot(violet_delta, violet_delta) * 4.8);
+        let cyan_delta = delta - vec2<f32>(0.20, 0.05);
+        let cyan_lobe = exp(-dot(cyan_delta, cyan_delta) * 5.2);
 
-        // Orijinal Gemini ekran görüntüsündeki derin lacivert-mavi atmosfer renkleri
-        let deep_cobalt = vec3<f32>(0.085, 0.165, 0.420);
-        let midnight_navy = vec3<f32>(0.038, 0.072, 0.205);
-        let royal_tint = vec3<f32>(0.120, 0.220, 0.520);
+        // Ekran kenarlarına yaklaşırken pure #131314 üzerine sıfıra sönümleme
+        let edge_vignette = smoothstep(0.98, 0.22, dist);
 
-        let radial_color = mix(midnight_navy, deep_cobalt, core_falloff) + royal_tint * (core_falloff * core_falloff * 0.35);
-        let intensity = (outer_falloff * 0.58 + core_falloff * 0.34) * edge_vignette * u.energy;
+        let midnight_navy = vec3<f32>(0.044, 0.090, 0.265);
+        let deep_sapphire = vec3<f32>(0.125, 0.260, 0.640);
+        let luminous_core = vec3<f32>(0.210, 0.420, 0.880);
+        let nebula_violet = vec3<f32>(0.250, 0.165, 0.640);
+        let starlight_cyan = vec3<f32>(0.110, 0.410, 0.740);
+
+        let radial_color = mix(midnight_navy, deep_sapphire, core_falloff)
+            + luminous_core * (core_falloff * core_falloff * 0.46)
+            + nebula_violet * (violet_lobe * 0.28)
+            + starlight_cyan * (cyan_lobe * 0.22);
+
+        let intensity = (outer_falloff * 0.68 + core_falloff * 0.40 + (violet_lobe + cyan_lobe) * 0.09)
+            * edge_vignette * u.energy;
 
         if (intensity < 0.002) {
             discard;
@@ -597,22 +678,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // 8-bit banding'i tamamen kıran piksel bazlı IGN dithering (yalnızca görünür piksellerde)
         let dither = ign_dither(in.clip_pos.xy) * smoothstep(0.002, 0.03, intensity);
         let premul_rgb = max(radial_color * intensity + vec3<f32>(dither), vec3<f32>(0.0));
-        let alpha = clamp(intensity + dither * 0.5, 0.0, 0.85);
+        let alpha = clamp(intensity + dither * 0.5, 0.0, 0.90);
         return vec4<f32>(premul_rgb, alpha);
     }
 
     let center = size * 0.5;
     let rel = px - center;
     let t = u.time;
-    let wave1 = sin(in.uv.x * 6.28318 * 0.95 - t * 0.95 + sin(in.uv.y * 3.2 + t * 0.55) * 0.35);
-    let wave2 = cos(in.uv.x * 6.28318 * 0.55 + t * 0.70 - in.uv.y * 1.8);
-    let palette_pos = in.uv.x * 0.45 + wave1 * 0.12 + wave2 * 0.08 + t * 0.07;
-    let base_rgb = gemini_subtle_palette(palette_pos);
-    let shimmer = 0.92 + 0.08 * sin(in.uv.x * 9.0 - t * 1.9 + wave2 * 1.2);
-    let rgb = base_rgb * shimmer;
+    let wave1 = sin(in.uv.x * 6.28318 * 1.05 - t * 1.05 + sin(in.uv.y * 3.4 + t * 0.65) * 0.40);
+    let wave2 = cos(in.uv.x * 6.28318 * 0.62 + t * 0.78 - in.uv.y * 2.1);
+    let palette_pos = in.uv.x * 0.52 + wave1 * 0.14 + wave2 * 0.09 + t * 0.09;
+    let base_rgb = gemini_aurora_palette(palette_pos);
+    // İnce kristal cam parıltısı (specular shimmer crest)
+    let shimmer_base = 0.94 + 0.10 * sin(in.uv.x * 10.5 - t * 2.2 + wave2 * 1.4);
+    let prism_glint = pow(0.5 + 0.5 * sin(in.uv.x * 12.0 - t * 2.45 + in.uv.y * 2.6), 5.0) * 0.28;
+    let rgb = min(base_rgb * shimmer_base + vec3<f32>(0.85, 0.92, 1.0) * prism_glint, vec3<f32>(1.15));
 
     var alpha: f32 = 0.0;
-    let light_attenuation = select(1.0, 0.72, u.is_light != 0u);
+    let light_attenuation = select(1.0, 0.76, u.is_light != 0u);
 
     if (u.mode == 0u) {
         // Quad, yazma kutusunun her kenarından 24 px dışarı taşırılır.
@@ -631,31 +714,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         // İç öpücük (inner_kiss) YALNIZCA d < 0 (kutu içi) piksellerle kesin olarak sınırlıdır!
         let inside_only = smoothstep(0.5, -0.5, d);
-        let inner_band = smoothstep(-7.0, 0.0, d) * inside_only;
+        let inner_band = smoothstep(-7.5, 0.0, d) * inside_only;
 
-        let crisp_hairline = exp(-abs(d) * 1.55) * 0.54 * hairline_env;
-        let soft_halo = exp(-max(d, 0.0) * 0.38) * outer_window * outer_window * 0.20;
-        let inner_kiss = exp(-max(-d, 0.0) * 0.40) * inner_band * 0.05;
+        let crisp_hairline = exp(-abs(d) * 1.45) * (0.76 + prism_glint * 0.35) * hairline_env;
+        let soft_halo = exp(-max(d, 0.0) * 0.34) * outer_window * outer_window * 0.34;
+        let inner_kiss = exp(-max(-d, 0.0) * 0.36) * inner_band * 0.10;
 
         alpha = clamp(
             (crisp_hairline + soft_halo + inner_kiss) * quad_window * u.energy * light_attenuation,
             0.0,
-            0.70,
+            0.88,
         );
     } else if (u.mode == 1u) {
-        let edge_fade = smoothstep(0.0, 0.15, in.uv.x) * smoothstep(1.0, 0.85, in.uv.x);
-        let bottom_cut = smoothstep(size.y, size.y * 0.15, px.y);
-        let top_core = exp(-px.y * 1.1) * 0.72;
-        let veil_wave = exp(-px.y * (0.20 + 0.04 * wave1)) * 0.22;
-        alpha = clamp((top_core + veil_wave) * edge_fade * bottom_cut * u.energy * light_attenuation, 0.0, 0.68);
+        let edge_fade = smoothstep(0.0, 0.14, in.uv.x) * smoothstep(1.0, 0.86, in.uv.x);
+        let bottom_cut = smoothstep(size.y, size.y * 0.12, px.y);
+        let top_core = exp(-px.y * 0.95) * (0.88 + prism_glint * 0.30);
+        let veil_wave = exp(-px.y * (0.16 + 0.04 * wave1)) * 0.34;
+        alpha = clamp((top_core + veil_wave) * edge_fade * bottom_cut * u.energy * light_attenuation, 0.0, 0.84);
     } else {
         let half_box = max(center - vec2<f32>(1.0, 1.0), vec2<f32>(2.0, 2.0));
         let radius = min(u.corner_radius, min(half_box.x, half_box.y));
         let d = sd_rounded_box(rel, half_box, radius);
         let inside = smoothstep(1.0, -0.5, d);
-        let ribbon = 0.50 + 0.50 * sin((in.uv.x * 4.5 - t * 1.8) + in.uv.y * 2.0);
-        let edge_glow = exp(-abs(d) * 0.9) * 0.38;
-        alpha = clamp(inside * (0.18 + 0.26 * ribbon + edge_glow) * u.energy * light_attenuation, 0.0, 0.72);
+        let ribbon = 0.50 + 0.50 * sin((in.uv.x * 5.2 - t * 2.1) + in.uv.y * 2.2);
+        let edge_glow = exp(-abs(d) * 0.82) * (0.54 + prism_glint * 0.35);
+        // Metin okunabilirliğini koruyan zengin nebula-cam içi + parlak kenar vurgusu
+        alpha = clamp(inside * (0.24 + 0.30 * ribbon + edge_glow) * u.energy * light_attenuation, 0.0, 0.84);
     }
 
     // Kesin saydamlık koruması: parıltı eşiği altındaki tüm pikseller doğrudan discard edilir;
@@ -719,12 +803,38 @@ mod tests {
             let outer_window = smoothstep(14.0, 0.0, d);
             let hairline_env = smoothstep(5.0, 0.0, d.abs());
             let inside_only = smoothstep(0.5, -0.5, d);
-            let inner_band = smoothstep(-7.0, 0.0, d) * inside_only;
-            let crisp_hairline = (-d.abs() * 1.55).exp() * 0.54 * hairline_env;
-            let soft_halo = (-d.max(0.0) * 0.38).exp() * outer_window * outer_window * 0.20;
-            let inner_kiss = (-(-d).max(0.0) * 0.40).exp() * inner_band * 0.05;
+            let inner_band = smoothstep(-7.5, 0.0, d) * inside_only;
+            let crisp_hairline = (-d.abs() * 1.45).exp() * 0.86 * hairline_env;
+            let soft_halo = (-d.max(0.0) * 0.34).exp() * outer_window * outer_window * 0.34;
+            let inner_kiss = (-(-d).max(0.0) * 0.36).exp() * inner_band * 0.10;
             let total = crisp_hairline + soft_halo + inner_kiss;
             assert_eq!(total, 0.0, "d={d} noktasında dış parıltı tam 0.0 olmalı");
+        }
+    }
+
+    #[test]
+    fn wgpu_default_adapter_is_inspectable() {
+        let instance = wgpu::Instance::default();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("tokio current_thread runtime");
+        let adapter = rt.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }));
+        if let Ok(ad) = adapter {
+            let info = ad.get_info();
+            println!(
+                "WGPU_VERIFIED_ADAPTER backend={:?} device_type={:?} name={}",
+                info.backend, info.device_type, info.name
+            );
+            assert_ne!(info.backend, wgpu::Backend::Noop);
+            assert!(
+                !info.name.trim().is_empty(),
+                "wgpu adaptör adı boş olmamalı"
+            );
         }
     }
 }

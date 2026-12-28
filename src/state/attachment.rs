@@ -7,9 +7,10 @@
 
 use crate::utils::i18n::{t, Lang, TextKey};
 use egui::TextureHandle;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 /// Unique opaque identifier for a photo attachment across composer, chat, and lightbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -90,6 +91,13 @@ pub enum AttachmentState {
         /// Original encoded bytes for lossless Save As and Gemini upload.
         raw_bytes: Vec<u8>,
     },
+    /// GPU VRAM/bellek tasarrufu için etkin olmayan eski sohbetlerden boşaltılmış doku.
+    /// İlgili sohbet tekrar açıldığında yerel disk önbelleğinden veya ağdan anında geri yüklenir.
+    Evicted {
+        dimensions: [u32; 2],
+        #[allow(dead_code)]
+        mime_type: String,
+    },
     Failed {
         reason: String,
         attempts_made: u8,
@@ -108,6 +116,7 @@ pub struct AttachmentItem {
     #[allow(dead_code)]
     pub caption: Option<String>,
     pub manual_retries: u32,
+    pub last_used_at: Instant,
 }
 
 impl AttachmentItem {
@@ -126,6 +135,7 @@ impl AttachmentItem {
             known_dimensions,
             caption,
             manual_retries: 0,
+            last_used_at: Instant::now(),
         }
     }
 
@@ -133,7 +143,8 @@ impl AttachmentItem {
     /// before decoding completes, guaranteeing zero text/image overlap.
     pub fn aspect_ratio(&self) -> f32 {
         let dims = match &self.state {
-            AttachmentState::Ready { dimensions, .. } => Some(*dimensions),
+            AttachmentState::Ready { dimensions, .. }
+            | AttachmentState::Evicted { dimensions, .. } => Some(*dimensions),
             _ => self.known_dimensions,
         };
         match dims {
@@ -191,6 +202,7 @@ impl AttachmentItem {
                 dimensions[1],
                 format_bytes(*byte_len as u64)
             ),
+            AttachmentState::Evicted { .. } => t(lang, TextKey::AttachLoading).to_owned(),
             AttachmentState::Failed { reason, .. } => reason.clone(),
         }
     }
@@ -273,6 +285,7 @@ impl AttachmentRegistry {
         if let Some(item) = self.items.get_mut(&id) {
             let byte_len = raw_bytes.len();
             item.known_dimensions = Some(dimensions);
+            item.last_used_at = Instant::now();
             item.state = AttachmentState::Ready {
                 texture,
                 dimensions,
@@ -282,6 +295,95 @@ impl AttachmentRegistry {
                 raw_bytes,
             };
         }
+    }
+
+    pub fn touch(&mut self, id: AttachmentId) {
+        if let Some(item) = self.items.get_mut(&id) {
+            item.last_used_at = Instant::now();
+        }
+    }
+
+    /// Artık hiçbir sohbette kullanılmayan yetim görselleri siler ve etkin olmayan eski
+    /// sohbetlerdeki `max_inactive_ready` sınırını aşan GPU dokularını LRU sırasıyla boşaltır.
+    pub fn evict_unused_textures(
+        &mut self,
+        referenced_ids: &HashSet<AttachmentId>,
+        protected_ids: &HashSet<AttachmentId>,
+        max_inactive_ready: usize,
+    ) -> usize {
+        let mut freed = 0usize;
+
+        // 1. Silinmiş sohbetlerden kalan sahipsiz kayıtları tamamen temizle
+        let orphan_ids: Vec<AttachmentId> = self
+            .items
+            .iter()
+            .filter(|(id, item)| {
+                !referenced_ids.contains(id) && !protected_ids.contains(id) && !item.is_loading()
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in orphan_ids {
+            if self.remove(id).is_some() {
+                freed += 1;
+            }
+        }
+
+        // 2. Etkin olmayan sohbetlerdeki yeniden yüklenebilir Ready dokuları LRU ile sınırla
+        let mut inactive_ready: Vec<(AttachmentId, Instant)> = self
+            .items
+            .iter()
+            .filter(|(id, item)| {
+                !protected_ids.contains(id)
+                    && item.is_ready()
+                    && matches!(
+                        item.source,
+                        AttachmentSource::RemoteUrl { .. } | AttachmentSource::LocalFile { .. }
+                    )
+            })
+            .map(|(id, item)| (*id, item.last_used_at))
+            .collect();
+
+        if inactive_ready.len() > max_inactive_ready {
+            inactive_ready.sort_by_key(|(_, ts)| *ts);
+            let evict_count = inactive_ready.len() - max_inactive_ready;
+            for (id, _) in inactive_ready.into_iter().take(evict_count) {
+                if let Some(item) = self.items.get_mut(&id) {
+                    if let AttachmentState::Ready {
+                        dimensions,
+                        mime_type,
+                        ..
+                    } = &item.state
+                    {
+                        let dims = *dimensions;
+                        let mime = mime_type.clone();
+                        item.state = AttachmentState::Evicted {
+                            dimensions: dims,
+                            mime_type: mime,
+                        };
+                        freed += 1;
+                    }
+                }
+            }
+        }
+
+        freed
+    }
+
+    /// Aktif hale gelen sohbette daha önce GPU VRAM'den boşaltılmış görseller varsa
+    /// yeniden yüklenmek üzere sıraya alır.
+    pub fn restore_evicted(&mut self, ids: &[AttachmentId]) -> Vec<(AttachmentId, AttachmentSource)> {
+        let mut to_reload = Vec::new();
+        let now = Instant::now();
+        for &id in ids {
+            if let Some(item) = self.items.get_mut(&id) {
+                item.last_used_at = now;
+                if matches!(item.state, AttachmentState::Evicted { .. }) {
+                    item.state = AttachmentState::Queued;
+                    to_reload.push((id, item.source.clone()));
+                }
+            }
+        }
+        to_reload
     }
 
     pub fn mark_failed(
@@ -363,5 +465,53 @@ mod tests {
         assert!(reg.get(b).unwrap().is_loading());
         assert!((reg.get(a).unwrap().aspect_ratio() - (4.0 / 3.0)).abs() < 0.01);
         assert!((reg.get(b).unwrap().aspect_ratio() - 1.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn evict_unused_textures_removes_orphans_and_restores_evicted() {
+        let mut reg = AttachmentRegistry::new();
+        let orphan = AttachmentId::next();
+        let active_evicted = AttachmentId::next();
+
+        reg.insert(AttachmentItem::new(
+            orphan,
+            "orphan.png",
+            AttachmentSource::RemoteUrl {
+                url: "https://lh3.googleusercontent.com/orphan".into(),
+            },
+            Some([640, 480]),
+            None,
+        ));
+        reg.mark_failed(orphan, "old".into(), 1, false);
+
+        reg.insert(AttachmentItem::new(
+            active_evicted,
+            "old_chat.png",
+            AttachmentSource::RemoteUrl {
+                url: "https://lh3.googleusercontent.com/old_chat".into(),
+            },
+            Some([1024, 768]),
+            None,
+        ));
+        if let Some(item) = reg.items.get_mut(&active_evicted) {
+            item.state = AttachmentState::Evicted {
+                dimensions: [1024, 768],
+                mime_type: "image/png".into(),
+            };
+        }
+
+        let mut referenced = HashSet::new();
+        referenced.insert(active_evicted);
+        let protected = HashSet::new();
+
+        let freed = reg.evict_unused_textures(&referenced, &protected, 24);
+        assert_eq!(freed, 1, "Sahipsiz ek tamamen kaldırılmalı");
+        assert!(reg.get(orphan).is_none());
+        assert!(reg.get(active_evicted).is_some());
+
+        let to_reload = reg.restore_evicted(&[active_evicted]);
+        assert_eq!(to_reload.len(), 1);
+        assert_eq!(to_reload[0].0, active_evicted);
+        assert!(reg.get(active_evicted).unwrap().is_loading());
     }
 }

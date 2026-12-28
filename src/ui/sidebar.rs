@@ -14,9 +14,10 @@ use crate::ui::theme::{
     ThemeMode, UiIcon,
 };
 use crate::utils::i18n::{t, Lang, TextKey};
+use crate::utils::perf::SpringValue;
 use egui::{
     pos2, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Pos2, Rect,
-    ScrollArea, Sense, Stroke, TextEdit, TextureHandle, Ui, Vec2,
+    ScrollArea, Sense, Shape, Stroke, TextEdit, TextureHandle, Ui, Vec2,
 };
 
 #[derive(Debug, Clone)]
@@ -36,6 +37,43 @@ pub enum SidebarAction {
 pub struct SidebarUiState {
     pub search_open: bool,
     pub pinned_only: bool,
+    /// Aktif seçili sohbet hapının yumuşak dikey kayma yayı (liste içi koordinat, hedefe ulaşınca 0 FPS).
+    pub active_pill_y: Option<SpringValue>,
+    /// Kullanıcı en alttan uzaklaşıp tekrar aşağı indiğinde sayfalama kilidini güvenli şekilde yeniden açar.
+    pub scrolled_away_from_bottom: bool,
+}
+
+impl SidebarUiState {
+    pub fn step_animations(&mut self, dt: f32, reduce_motion: bool) -> bool {
+        if let Some(spring) = &mut self.active_pill_y {
+            spring.step(dt, reduce_motion)
+        } else {
+            false
+        }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.active_pill_y
+            .as_ref()
+            .map(SpringValue::is_moving)
+            .unwrap_or(false)
+    }
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.001 {
+        return a;
+    }
+    if t >= 0.999 {
+        return b;
+    }
+    Color32::from_rgba_unmultiplied(
+        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8,
+        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8,
+        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8,
+        (a.a() as f32 + (b.a() as f32 - a.a() as f32) * t).round() as u8,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -255,6 +293,11 @@ pub fn render_sidebar(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let row_w = ui.available_width();
+                let list_origin_x = ui.cursor().left();
+                let list_origin_y = ui.cursor().top();
+                // Aktif seçim hapı tüm metinlerin arkasında yumuşakça süzülsün diye arka plan yuvası ayır
+                let active_pill_slot = ui.painter().add(Shape::Noop);
+                let mut active_target_local_y: Option<f32> = None;
 
                 for conv in &chat.conversations {
                     if conv.summary.remote_id.is_none()
@@ -298,6 +341,10 @@ pub fn render_sidebar(
                         },
                     );
 
+                    if is_active && !is_deleting {
+                        active_target_local_y = Some(row_rect.top() - list_origin_y);
+                    }
+
                     let scale_col = |c: Color32| {
                         if row_opacity >= 0.995 {
                             c
@@ -311,37 +358,38 @@ pub fn render_sidebar(
                         }
                     };
 
-                    let fill = if is_deleting {
-                        scale_col(Color32::from_rgba_unmultiplied(
+                    // 140 ms yumuşak hover geçişi (hedefe ulaşınca otomatik 0 FPS uyku)
+                    let hover_id = ui.make_persistent_id(("sb_row_hover", &conv.summary.id));
+                    let hover_t = ui.ctx().animate_bool_with_time(
+                        hover_id,
+                        !is_deleting && !is_active && row_resp.hovered(),
+                        0.14,
+                    );
+
+                    let clipped = ui.painter().with_clip_rect(row_rect);
+                    let shifted_rect = row_rect.translate(Vec2::new(slide_x, 0.0));
+                    if is_deleting {
+                        let del_fill = scale_col(Color32::from_rgba_unmultiplied(
                             colors.error_container.r(),
                             colors.error_container.g(),
                             colors.error_container.b(),
                             110,
-                        ))
-                    } else if is_active {
-                        colors.surface_container_high
-                    } else if row_resp.hovered() {
-                        Color32::from_rgba_unmultiplied(
+                        ));
+                        clipped.rect_filled(shifted_rect, CornerRadius::same(17), del_fill);
+                    } else if hover_t > 0.01 {
+                        let hover_alpha = (185.0 * hover_t).round() as u8;
+                        let hover_fill = Color32::from_rgba_unmultiplied(
                             colors.surface_container_high.r(),
                             colors.surface_container_high.g(),
                             colors.surface_container_high.b(),
-                            185,
-                        )
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-
-                    let clipped = ui.painter().with_clip_rect(row_rect);
-                    let shifted_rect = row_rect.translate(Vec2::new(slide_x, 0.0));
-                    if fill != Color32::TRANSPARENT {
-                        clipped.rect_filled(shifted_rect, CornerRadius::same(17), fill);
+                            hover_alpha,
+                        );
+                        clipped.rect_filled(shifted_rect, CornerRadius::same(17), hover_fill);
                     }
 
-                    let text_color = scale_col(if is_active || (!is_deleting && row_resp.hovered()) {
-                        item_bright_focus
-                    } else {
-                        item_bright_normal
-                    });
+                    let focus_blend = if is_active { 1.0 } else { hover_t };
+                    let text_color =
+                        scale_col(lerp_color(item_bright_normal, item_bright_focus, focus_blend));
 
                     let max_chars = if conv.summary.pinned { 24 } else { 28 };
                     clipped.text(
@@ -389,6 +437,37 @@ pub fn render_sidebar(
                     ui.add_space(2.0 * row_opacity);
                 }
 
+                // Aktif sohbet hapını yumuşak yay konumuyla tüm satırların arkasına yerleştir
+                if let Some(target_y) = active_target_local_y {
+                    let spring = ui_state.active_pill_y.get_or_insert_with(|| {
+                        let mut s = SpringValue::new(target_y, 320.0, 34.0);
+                        s.epsilon = 0.25;
+                        s
+                    });
+                    if (spring.target - target_y).abs() > 0.25 {
+                        // Çok uzak sıçramalarda (> 420px) kaydırma yerine doğrudan yakından süzül
+                        if (spring.value - target_y).abs() > 420.0 {
+                            spring.snap(target_y);
+                        } else {
+                            spring.set_target(target_y);
+                        }
+                    }
+                    let pill_rect = Rect::from_min_size(
+                        pos2(list_origin_x, list_origin_y + spring.value),
+                        Vec2::new(row_w, 34.0),
+                    );
+                    ui.painter().set(
+                        active_pill_slot,
+                        Shape::rect_filled(
+                            pill_rect,
+                            CornerRadius::same(17),
+                            colors.surface_container_high,
+                        ),
+                    );
+                } else {
+                    ui_state.active_pill_y = None;
+                }
+
                 if visible_count == 0 {
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
@@ -422,34 +501,54 @@ pub fn render_sidebar(
                             ));
                         });
                         ui.add_space(8.0);
-                    } else if !chat.has_more_conversations && visible_count >= 20 {
+                    } else if !chat.has_more_conversations && visible_count >= 10 {
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            ui.add_space(14.0);
-                            ui.label(typo.text(
-                                TextRole::LabelSmall,
-                                t(lang, TextKey::NoMoreOlderChats),
-                                colors.on_surface_muted,
-                            ));
+                            ui.add_space(10.0);
+                            let retry_resp = ui
+                                .add(
+                                    egui::Button::new(typo.text(
+                                        TextRole::LabelSmall,
+                                        t(lang, TextKey::NoMoreOlderChats),
+                                        colors.on_surface_muted,
+                                    ))
+                                    .frame(false),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            if retry_resp.clicked() {
+                                chat.reset_pagination_state();
+                                actions.push(SidebarAction::LoadMoreConversations);
+                            }
                         });
                         ui.add_space(6.0);
                     }
                 }
             });
 
-        // Sonsuz kaydırma (infinite scroll): kullanıcı liste sonuna yaklaştıkça eski sohbetleri iste
+        // Sonsuz kaydırma (infinite scroll): liste 50'den azsa ve henüz kaydırma çubuğu bile
+        // dolmadıysa ya da kullanıcı liste sonuna yaklaştıysa otomatik olarak daha eski sohbetleri iste;
+        // en alttan uzaklaşıp tekrar aşağı indiğinde kalıcı kilitlenmeyi önlemek için yeniden dener.
         if matches!(bridge_status, BridgeStatus::Authenticated)
             && !ui_state.pinned_only
             && query.is_empty()
             && visible_count > 0
             && !chat.loading_more_conversations
-            && chat.has_more_conversations
         {
             let max_scroll =
                 (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
-            let near_bottom =
-                max_scroll > 12.0 && (max_scroll - scroll_out.state.clamped_offset().y) <= 72.0;
-            if near_bottom {
+            let dist_from_bottom = max_scroll - scroll_out.state.clamped_offset().y;
+            if max_scroll > 4.0 && dist_from_bottom > 180.0 {
+                ui_state.scrolled_away_from_bottom = true;
+            }
+            let near_bottom = max_scroll > 4.0 && dist_from_bottom <= 120.0;
+            let short_list_needs_fill = max_scroll <= 4.0 && visible_count < 50;
+
+            if near_bottom && !chat.has_more_conversations && ui_state.scrolled_away_from_bottom {
+                ui_state.scrolled_away_from_bottom = false;
+                chat.allow_retry_load_more();
+            }
+
+            if chat.has_more_conversations && (near_bottom || short_list_needs_fill) {
                 actions.push(SidebarAction::LoadMoreConversations);
             }
         }

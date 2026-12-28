@@ -60,14 +60,14 @@ impl RevealCursor {
         Self { offset: 0.0, head }
     }
 
-    /// Verilen karakter konumundaki opaklığı `[0.0, 1.0]` aralığında döndürür.
+    /// Verilen karakter konumundaki opaklığı `[0.0, 1.0]` aralığında cubic ease-out eğrisiyle döndürür.
     fn alpha_at(&self, char_pos: f32) -> f32 {
         let Some(head) = self.head else {
             return 1.0;
         };
         let t = ((head - char_pos) / STREAM_REVEAL_FADE_CHARS).clamp(0.0, 1.0);
-        // Smoothstep eğrisi: yumuşak, göz yormayan sinematik belirme
-        t * t * (3.0 - 2.0 * t)
+        // Cubic ease-out: ~180 ms içinde yumuşak ve net belirme
+        1.0 - (1.0 - t).powi(3)
     }
 
     fn is_block_visible(&self) -> bool {

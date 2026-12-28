@@ -54,6 +54,60 @@ pub struct ComposerUiState {
     pub thinking_submenu_open: bool,
     /// Global kısayolla pencere öne getirildiğinde yazma kutusuna tek seferlik odak verir.
     pub request_focus: bool,
+    /// Açılır menüler için 165 ms yumuşak ease-out açılış ilerlemeleri (`0.0..=1.0`, bitince 0 FPS uyku).
+    pub plus_menu_anim: f32,
+    pub model_menu_anim: f32,
+    pub thinking_menu_anim: f32,
+}
+
+impl ComposerUiState {
+    /// Açılır menülerin fade + hafif kayma animasyonlarını ilerletir; hedefe ulaşınca `false` döner.
+    pub fn step_animations(&mut self, dt: f32, reduce_motion: bool) -> bool {
+        const POPOVER_DURATION_SECS: f32 = 0.165;
+        let step = if reduce_motion {
+            1.0
+        } else {
+            dt.clamp(0.0005, 0.05) / POPOVER_DURATION_SECS
+        };
+
+        let mut animating = false;
+        let advance = |open: bool, prog: &mut f32, moving: &mut bool| {
+            if open {
+                if *prog < 1.0 {
+                    *prog = (*prog + step).min(1.0);
+                    if *prog < 1.0 {
+                        *moving = true;
+                    }
+                }
+            } else {
+                *prog = 0.0;
+            }
+        };
+
+        advance(self.plus_menu_open, &mut self.plus_menu_anim, &mut animating);
+        advance(
+            self.model_menu_open,
+            &mut self.model_menu_anim,
+            &mut animating,
+        );
+        advance(
+            self.model_menu_open && self.thinking_submenu_open,
+            &mut self.thinking_menu_anim,
+            &mut animating,
+        );
+        animating
+    }
+
+    pub fn is_animating(&self) -> bool {
+        (self.plus_menu_open && self.plus_menu_anim < 1.0)
+            || (self.model_menu_open && self.model_menu_anim < 1.0)
+            || (self.model_menu_open && self.thinking_submenu_open && self.thinking_menu_anim < 1.0)
+    }
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let clamped = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - clamped).powi(3)
 }
 
 pub struct ComposerRenderResult {
@@ -444,19 +498,28 @@ pub fn render_composer_popovers(
             .plus_anchor
             .unwrap_or(pos2(screen.center().x - 200.0, screen.bottom() - 80.0));
         let open_below = anchor.y + menu_h + 16.0 < screen.bottom();
+        let eased = ease_out_cubic(ui_state.plus_menu_anim);
+        let slide_y = if open_below {
+            -(1.0 - eased) * 7.0
+        } else {
+            (1.0 - eased) * 7.0
+        };
         let pos = pos2(
             anchor.x.clamp(12.0, (screen.right() - menu_w - 12.0).max(12.0)),
-            if open_below {
+            (if open_below {
                 anchor.y + 8.0
             } else {
                 (anchor.y - 36.0 - menu_h - 8.0).max(12.0)
-            },
+            }) + slide_y,
         );
 
         let resp = egui::Area::new(egui::Id::unique("composer_plus_popover"))
             .order(Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
+                if eased < 0.999 {
+                    ui.multiply_opacity(0.18 + 0.82 * eased);
+                }
                 Frame::new()
                     .fill(colors.surface_container)
                     .stroke(Stroke::new(1.0, colors.outline_variant))
@@ -518,15 +581,21 @@ pub fn render_composer_popovers(
         let anchor = ui_state
             .model_anchor
             .unwrap_or(pos2(screen.center().x + 260.0, screen.bottom() - 80.0));
+        let model_eased = ease_out_cubic(ui_state.model_menu_anim);
+        let model_slide_y = (1.0 - model_eased) * 7.0;
         let pos = pos2(
             (anchor.x - menu_w).clamp(12.0, (screen.right() - menu_w - 12.0).max(12.0)),
-            (anchor.y - menu_h - 10.0).clamp(12.0, (screen.bottom() - menu_h - 12.0).max(12.0)),
+            (anchor.y - menu_h - 10.0).clamp(12.0, (screen.bottom() - menu_h - 12.0).max(12.0))
+                + model_slide_y,
         );
 
         let main_resp = egui::Area::new(egui::Id::unique("composer_model_popover"))
             .order(Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
+                if model_eased < 0.999 {
+                    ui.multiply_opacity(0.18 + 0.82 * model_eased);
+                }
                 Frame::new()
                     .fill(colors.surface_container)
                     .stroke(Stroke::new(1.0, colors.outline_variant))
@@ -767,10 +836,12 @@ pub fn render_composer_popovers(
         if ui_state.thinking_submenu_open {
             let sub_w = 196.0;
             let sub_h = 186.0;
+            let sub_eased = ease_out_cubic(ui_state.thinking_menu_anim);
+            let sub_slide_x = (1.0 - sub_eased) * -6.0;
             let sub_x = if pos.x + menu_w + 8.0 + sub_w < screen.right() {
-                pos.x + menu_w + 8.0
+                pos.x + menu_w + 8.0 + sub_slide_x
             } else {
-                (pos.x - sub_w - 8.0).max(12.0)
+                (pos.x - sub_w - 8.0).max(12.0) - sub_slide_x
             };
             let sub_y = (pos.y + menu_h - sub_h)
                 .clamp(12.0, (screen.bottom() - sub_h - 12.0).max(12.0));
@@ -779,6 +850,9 @@ pub fn render_composer_popovers(
                 .order(Order::Foreground)
                 .fixed_pos(pos2(sub_x, sub_y))
                 .show(ctx, |ui| {
+                    if sub_eased < 0.999 {
+                        ui.multiply_opacity(0.18 + 0.82 * sub_eased);
+                    }
                     Frame::new()
                         .fill(colors.surface_container)
                         .stroke(Stroke::new(1.0, colors.outline_variant))
@@ -986,7 +1060,9 @@ fn render_attachment_chip_strip(
                                     });
                                 }
                             }
-                            AttachmentState::Queued | AttachmentState::Loading { .. } => {
+                            AttachmentState::Queued
+                            | AttachmentState::Loading { .. }
+                            | AttachmentState::Evicted { .. } => {
                                 let (rect, _) =
                                     ui.allocate_exact_size(thumb_size, Sense::hover());
                                 ui.painter().rect_filled(

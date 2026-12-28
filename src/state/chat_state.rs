@@ -36,8 +36,11 @@ impl MessageStatus {
     }
 }
 
-/// Akıcı yanıt yazım animasyonunda ön uç yumuşak belirme penceresi (karakter cinsinden).
-pub const STREAM_REVEAL_FADE_CHARS: f32 = 32.0;
+/// Akıcı yanıt yazım animasyonunda ön uç yumuşak ease-out belirme penceresi (karakter cinsinden).
+pub const STREAM_REVEAL_FADE_CHARS: f32 = 24.0;
+
+/// Yerel DPAPI önbelleğindeki sabitlenmemiş eski kayıtların otomatik temizlenme süresi (3 hafta).
+pub const LOCAL_CACHE_MAX_AGE_DAYS: i64 = 21;
 
 pub struct ChatMessage {
     pub id: String,
@@ -54,6 +57,8 @@ pub struct ChatMessage {
     pub reveal_head: Option<f32>,
     /// Damped/yumuşatılmış akıcı yazım hızı (karakter/sn); "tak tak" sıçramaları yok eder.
     pub reveal_velocity: f32,
+    /// Uzun sohbetlerde görünmeyen mesajların layout yükünü azaltmak için ölçülmüş `(sütun_genişliği, yükseklik)`.
+    pub cached_layout_height: Option<(f32, f32)>,
 }
 
 impl ChatMessage {
@@ -72,6 +77,7 @@ impl ChatMessage {
             entrance,
             reveal_head: None,
             reveal_velocity: 0.0,
+            cached_layout_height: None,
         }
     }
 
@@ -90,6 +96,7 @@ impl ChatMessage {
             entrance,
             reveal_head: Some(0.0),
             reveal_velocity: 0.0,
+            cached_layout_height: None,
         }
     }
 
@@ -108,6 +115,7 @@ impl ChatMessage {
             entrance,
             reveal_head: None,
             reveal_velocity: 0.0,
+            cached_layout_height: None,
         }
     }
 
@@ -120,12 +128,21 @@ impl ChatMessage {
     }
 
     pub fn reconcile_snapshot(&mut self, markdown: &str) -> StreamUpdate {
-        self.parser.reconcile_snapshot(markdown)
+        let prev_len = self.parser.raw_text().len();
+        let update = self.parser.reconcile_snapshot(markdown);
+        if update.added_chars > 0
+            || !update.new_images.is_empty()
+            || self.parser.raw_text().len() != prev_len
+        {
+            self.cached_layout_height = None;
+        }
+        update
     }
 
     pub fn attach_image(&mut self, id: AttachmentId) {
         if !self.attachments.contains(&id) {
             self.attachments.push(id);
+            self.cached_layout_height = None;
         }
     }
 
@@ -165,18 +182,16 @@ impl ChatMessage {
         let mult = speed_multiplier.clamp(0.5, 2.0);
         let dt_clamped = dt.clamp(0.0005, 0.05);
 
-        // Tampon büyüdükçe akıcı hızlanan, tampon azaldıkça yumuşakça yavaşlayan hedef hız eğrisi
-        let desired_vel = if self.status.is_active() {
-            ((34.0 + backlog.powf(0.84) * 3.1) * mult).clamp(28.0 * mult, 340.0 * mult)
-        } else {
-            ((48.0 + backlog.powf(0.88) * 3.8) * mult).clamp(42.0 * mult, 420.0 * mult)
-        };
+        // Yeni gelen kelime/cümle parçalarını yapay gecikme olmadan (~180 ms içinde)
+        // yumuşak ease-out fade-in ile ekrana döken yüksek tepkili akış hızı
+        let target_window_secs = if self.status.is_active() { 0.18 } else { 0.15 };
+        let desired_vel = ((backlog / target_window_secs) * mult).clamp(95.0 * mult, 1400.0 * mult);
 
-        // Ani hız sıçramasını ve duraksamayı ("tak tak") önleyen damped hız ivmesi
+        // Hızlı ivmelenme, yumuşak sönümleme -> sıfır yapay gecikme + ipeksi kuyruk açılışı
         let damping_rate = if desired_vel > self.reveal_velocity {
-            7.5
+            18.0
         } else {
-            5.2
+            9.5
         };
         let blend = 1.0 - (-damping_rate * dt_clamped).exp();
         self.reveal_velocity += (desired_vel - self.reveal_velocity) * blend;
@@ -202,6 +217,29 @@ pub struct ConversationSummary {
     pub updated_at: DateTime<Utc>,
     pub pinned: bool,
     pub preview: String,
+    /// Google Gemini kenar çubuğundaki birebir DOM sırası (0'dan başlar);
+    /// farklı senkronizasyon turlarında veya yerel önbellekle birleşirken sıranın kaymasını önler.
+    #[serde(default)]
+    pub remote_order: Option<u32>,
+    /// Bu sohbetin yerel DPAPI önbelleğine en son yazıldığı/doğrulandığı zaman damgası.
+    #[serde(default)]
+    pub cached_at: Option<DateTime<Utc>>,
+    /// Kullanıcının bu sohbete en son eriştiği (açtığı veya mesaj gönderdiği) zaman damgası.
+    #[serde(default)]
+    pub last_accessed_at: Option<DateTime<Utc>>,
+}
+
+/// Sabitlenmemiş bir yerel önbellek kaydının 21 günü (3 haftayı) aşıp aşmadığını kontrol eder.
+/// Sabitlenmiş sohbetler her zaman korunur; yalnızca yerel disk önbelleğini ilgilendirir.
+pub fn is_local_cache_entry_expired(summary: &ConversationSummary, now: DateTime<Utc>) -> bool {
+    if summary.pinned {
+        return false;
+    }
+    let freshness = summary
+        .last_accessed_at
+        .or(summary.cached_at)
+        .unwrap_or(summary.updated_at);
+    now.signed_duration_since(freshness) > chrono::Duration::days(LOCAL_CACHE_MAX_AGE_DAYS)
 }
 
 pub struct Conversation {
@@ -217,14 +255,18 @@ pub struct Conversation {
 
 impl Conversation {
     pub fn new_empty(title: impl Into<String>) -> Self {
+        let now = Utc::now();
         Self {
             summary: ConversationSummary {
                 id: Uuid::new_v4().to_string(),
                 remote_id: None,
                 title: title.into(),
-                updated_at: Utc::now(),
+                updated_at: now,
                 pinned: false,
                 preview: String::new(),
+                remote_order: None,
+                cached_at: Some(now),
+                last_accessed_at: Some(now),
             },
             messages: Vec::new(),
             loading_history: false,
@@ -234,14 +276,18 @@ impl Conversation {
     }
 
     pub fn from_remote(remote_id: String, title: String, pinned: bool) -> Self {
+        let now = Utc::now();
         Self {
             summary: ConversationSummary {
                 id: format!("remote:{remote_id}"),
                 remote_id: Some(remote_id),
                 title,
-                updated_at: Utc::now(),
+                updated_at: now,
                 pinned,
                 preview: String::new(),
+                remote_order: None,
+                cached_at: Some(now),
+                last_accessed_at: None,
             },
             messages: Vec::new(),
             loading_history: false,
@@ -289,6 +335,8 @@ pub type PendingMessageImages = (String, Vec<(String, String)>);
 
 pub struct LoadedConversationOutcome {
     pub had_loading_screen: bool,
+    /// Stale-while-revalidate: arka plandan gelen içerik mevcut yerel önbellekten gerçekten farklıysa `true`.
+    pub content_changed: bool,
     pub pending_images: Vec<PendingMessageImages>,
 }
 
@@ -341,6 +389,8 @@ pub struct ChatState {
     pub load_more_started_at: Option<Instant>,
     /// İstek sıklığını sınırlayan son tamamlama anı.
     pub last_load_more_finished_at: Option<Instant>,
+    /// Ardışık boş sayfalama yanıtı sayacı (`has_more` erken kapanmasını önler).
+    pub consecutive_empty_pages: u8,
 }
 
 impl Default for ChatState {
@@ -371,6 +421,7 @@ impl ChatState {
             load_more_request_id: 0,
             load_more_started_at: None,
             last_load_more_finished_at: None,
+            consecutive_empty_pages: 0,
         }
     }
 
@@ -418,12 +469,15 @@ impl ChatState {
             .iter_mut()
             .find(|c| c.summary.id == id)?;
         conv.load_error = None;
+        conv.summary.last_accessed_at = Some(Utc::now());
 
         if let Some(remote_id) = conv.summary.remote_id.clone() {
             if conv.messages.is_empty() {
                 conv.loading_history = true;
                 self.scroll_to_bottom_requested = false;
             } else {
+                // Stale-while-revalidate: yerel DPAPI önbelleğindeki mesajlar 0 gecikmeyle anında
+                // görünür; arka planda WebView2 sessizce taze veriyi denetler.
                 self.scroll_to_bottom_requested = true;
             }
             self.active_load = Some(ActiveLoadRequest {
@@ -654,9 +708,25 @@ impl ChatState {
 
     pub fn sort_conversations(&mut self) {
         self.conversations.sort_by(|a, b| {
+            // 1. Önce sabitlenmiş sohbetler (Gemini'deki kendi sıralarıyla)
             b.summary
                 .pinned
                 .cmp(&a.summary.pinned)
+                // 2. Gemini'den canlı çekilen kesin sıra numarası (yerel yeni sohbetler en üstte)
+                .then_with(|| {
+                    let rank = |c: &Conversation| -> u32 {
+                        if c.summary.remote_id.is_none() {
+                            0
+                        } else {
+                            c.summary
+                                .remote_order
+                                .map(|o| o.saturating_add(1))
+                                .unwrap_or(u32::MAX)
+                        }
+                    };
+                    rank(a).cmp(&rank(b))
+                })
+                // 3. Eşitlikte en güncel zaman damgası önde
                 .then_with(|| b.summary.updated_at.cmp(&a.summary.updated_at))
         });
     }
@@ -719,6 +789,9 @@ impl ChatState {
         };
 
         local.summary.remote_id = Some(clean_remote.to_owned());
+        if local.summary.remote_order.is_none() {
+            local.summary.remote_order = Some(0);
+        }
         if absorbed_pinned {
             local.summary.pinned = true;
         }
@@ -744,7 +817,7 @@ impl ChatState {
             return None;
         }
         if let Some(last_done) = self.last_load_more_finished_at {
-            if last_done.elapsed().as_millis() < 600 {
+            if last_done.elapsed().as_millis() < 1100 {
                 return None;
             }
         }
@@ -771,7 +844,20 @@ impl ChatState {
         self.last_load_more_finished_at = Some(Instant::now());
 
         let newly_merged = self.merge_remote_conversations(items);
-        self.has_more_conversations = has_more && (newly_merged > 0 || added_hint > 0);
+        if newly_merged > 0 || added_hint > 0 {
+            self.consecutive_empty_pages = 0;
+            self.has_more_conversations = has_more;
+        } else if !has_more {
+            self.consecutive_empty_pages = 0;
+            self.has_more_conversations = false;
+        } else {
+            // Geçici boş sayfa (ör. ağ gecikmesi / ilk hidrasyon kilidi) geldiyse hemen kapatma;
+            // en az 2 ardışık boş sayfadan sonra dur.
+            self.consecutive_empty_pages = self.consecutive_empty_pages.saturating_add(1);
+            if self.consecutive_empty_pages >= 2 {
+                self.has_more_conversations = false;
+            }
+        }
         newly_merged > 0
     }
 
@@ -792,6 +878,23 @@ impl ChatState {
         self.has_more_conversations = true;
         self.load_more_started_at = None;
         self.last_load_more_finished_at = None;
+        self.consecutive_empty_pages = 0;
+    }
+
+    /// Kullanıcı yukarı çıkıp tekrar aşağı kaydırdığında veya yeniden dene tıkladığında
+    /// kalıcı kilitlenmeyi önlemek için sayfalama kilidini güvenli bekleme süresi sonrası açar.
+    pub fn allow_retry_load_more(&mut self) {
+        if self.loading_more_conversations {
+            return;
+        }
+        let cooldown_ok = self
+            .last_load_more_finished_at
+            .map(|t| t.elapsed().as_secs_f32() >= 5.0)
+            .unwrap_or(true);
+        if cooldown_ok {
+            self.has_more_conversations = true;
+            self.consecutive_empty_pages = 0;
+        }
     }
 
     /// Gerçek Google Gemini sohbet listesini (başlık, ID ve sabitlenme durumuyla) sol menüye birleştirir.
@@ -813,7 +916,10 @@ impl ChatState {
 
         let mut added_count = 0usize;
         let base_time = Utc::now();
-        for (idx, item) in remote_list.into_iter().take(500).enumerate() {
+        let mut live_ids = std::collections::HashSet::with_capacity(remote_list.len());
+        let mut live_order_cursor = 0u32;
+
+        for item in remote_list.into_iter().take(1500) {
             if !is_valid_remote_conversation_id(&item.remote_id) {
                 continue;
             }
@@ -821,7 +927,12 @@ impl ChatState {
             if is_disallowed_conversation_title(title_trimmed) {
                 continue;
             }
-            let ordered_ts = base_time - chrono::Duration::seconds(idx as i64 * 2);
+            if !live_ids.insert(item.remote_id.clone()) {
+                continue;
+            }
+            let order_idx = live_order_cursor;
+            live_order_cursor = live_order_cursor.saturating_add(1);
+            let ordered_ts = base_time - chrono::Duration::seconds(order_idx as i64 * 2);
 
             if let Some(existing) = self
                 .conversations
@@ -832,8 +943,10 @@ impl ChatState {
                     existing.summary.title = title_trimmed.to_owned();
                 }
                 existing.summary.pinned = item.pinned;
+                existing.summary.remote_order = Some(order_idx);
                 // Sıralamayı Gemini'deki gerçek sırayla tutarlı koru (eski yüklenen sohbetler öne atlamasın)
                 existing.summary.updated_at = ordered_ts;
+                existing.summary.cached_at = Some(base_time);
             } else {
                 let clean_title = if title_trimmed.is_empty() {
                     "Gemini sohbeti".to_owned()
@@ -841,9 +954,25 @@ impl ChatState {
                     title_trimmed.to_owned()
                 };
                 let mut conv = Conversation::from_remote(item.remote_id, clean_title, item.pinned);
+                conv.summary.remote_order = Some(order_idx);
                 conv.summary.updated_at = ordered_ts;
+                conv.summary.cached_at = Some(base_time);
                 self.conversations.push(conv);
                 added_count += 1;
+            }
+        }
+
+        // Canlı listede yer almayan eski yerel önbellek sohbetleri varsa canlı listenin ALTINA it
+        // (eski önbellek zaman damgaları asla canlı Gemini sırasının önüne atlamasın)
+        if !live_ids.is_empty() {
+            let mut overflow_rank = 100_000u32;
+            for conv in &mut self.conversations {
+                if let Some(rid) = &conv.summary.remote_id {
+                    if !live_ids.contains(rid) {
+                        conv.summary.remote_order = Some(overflow_rank);
+                        overflow_rank = overflow_rank.saturating_add(1);
+                    }
+                }
             }
         }
         if self.conversations.is_empty() {
@@ -895,13 +1024,45 @@ impl ChatState {
         let was_loading_screen = conv.should_show_history_loading();
         conv.loading_history = false;
         conv.load_error = None;
+        let now = Utc::now();
+        conv.summary.cached_at = Some(now);
+        conv.summary.last_accessed_at = Some(now);
 
+        let mut title_changed = false;
         if let Some(t) = title {
             if is_meaningful_remote_title(t.trim())
                 && (conv.summary.title == "Gemini sohbeti" || conv.summary.title == "Yeni sohbet")
             {
                 conv.summary.title = t.trim().to_owned();
+                title_changed = true;
             }
+        }
+
+        // Stale-while-revalidate: yerel DPAPI önbelleği zaten birebir güncel ise
+        // mesajları sıfırlamadan, kaydırma konumunu zıplatmadan sessizce onayla!
+        let matches_cached = !conv.messages.is_empty()
+            && conv.messages.len() == turns.len()
+            && conv.messages.iter().zip(turns.iter()).all(|(m, t)| {
+                let expected_role = if t.is_user {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                };
+                m.role == expected_role && m.raw_content().trim() == t.markdown.trim()
+            });
+
+        if matches_cached {
+            let mut pending_images = Vec::new();
+            for (msg, turn) in conv.messages.iter().zip(turns) {
+                if !turn.image_urls.is_empty() && msg.attachments.is_empty() {
+                    pending_images.push((msg.id.clone(), turn.image_urls));
+                }
+            }
+            return Some(LoadedConversationOutcome {
+                had_loading_screen: was_loading_screen,
+                content_changed: title_changed || !pending_images.is_empty(),
+                pending_images,
+            });
         }
 
         let mut pending_images = Vec::new();
@@ -918,11 +1079,14 @@ impl ChatState {
             }
             conv.messages.push(msg);
         }
-        self.stick_to_bottom = true;
-        self.scroll_to_bottom_requested = true;
+        if was_loading_screen || self.stick_to_bottom {
+            self.stick_to_bottom = true;
+            self.scroll_to_bottom_requested = true;
+        }
 
         Some(LoadedConversationOutcome {
             had_loading_screen: was_loading_screen,
+            content_changed: true,
             pending_images,
         })
     }
@@ -951,6 +1115,8 @@ impl ChatState {
             conv.summary.title = derive_conversation_title(&prompt, attachments.len());
         }
         conv.summary.updated_at = now;
+        conv.summary.cached_at = Some(now);
+        conv.summary.last_accessed_at = Some(now);
         conv.summary.preview = derive_preview(&prompt, attachments.len());
         conv.loading_history = false;
         conv.load_error = None;
@@ -1054,7 +1220,10 @@ impl ChatState {
             .iter_mut()
             .find(|c| c.summary.id == stream.conversation_id)
         {
-            conv.summary.updated_at = Utc::now();
+            let now = Utc::now();
+            conv.summary.updated_at = now;
+            conv.summary.cached_at = Some(now);
+            conv.summary.last_accessed_at = Some(now);
         }
         Some((stream.message_id, update))
     }
@@ -1196,6 +1365,7 @@ impl ChatState {
             return;
         }
 
+        let now = Utc::now();
         let persisted: Vec<PersistedConversation> = self
             .conversations
             .iter()
@@ -1209,21 +1379,30 @@ impl ChatState {
                     .unwrap_or(true);
                 let clean_title = !is_disallowed_conversation_title(&c.summary.title)
                     || (c.summary.remote_id.is_none() && !c.messages.is_empty());
-                has_data && valid_remote && clean_title
+                // 21 günden (3 haftadan) eski sabitlenmemiş ve aktif olmayan yerel önbellek kayıtlarını at
+                let keep_fresh = c.summary.id == self.active_conversation_id
+                    || !is_local_cache_entry_expired(&c.summary, now);
+                has_data && valid_remote && clean_title && keep_fresh
             })
-            .take(100)
-            .map(|c| PersistedConversation {
-                summary: c.summary.clone(),
-                messages: c
-                    .messages
-                    .iter()
-                    .map(|m| PersistedMessage {
-                        id: m.id.clone(),
-                        role: m.role,
-                        content: m.raw_content().to_owned(),
-                        created_at: m.created_at,
-                    })
-                    .collect(),
+            .take(300)
+            .map(|c| {
+                let mut summary = c.summary.clone();
+                if summary.cached_at.is_none() {
+                    summary.cached_at = Some(now);
+                }
+                PersistedConversation {
+                    summary,
+                    messages: c
+                        .messages
+                        .iter()
+                        .map(|m| PersistedMessage {
+                            id: m.id.clone(),
+                            role: m.role,
+                            content: m.raw_content().to_owned(),
+                            created_at: m.created_at,
+                        })
+                        .collect(),
+                }
             })
             .collect();
 
@@ -1283,11 +1462,12 @@ impl ChatState {
             return;
         }
 
+        let now = Utc::now();
         let original_count = persisted.len();
         let mut loaded = Vec::with_capacity(persisted.len());
         let mut purged_any = false;
 
-        for item in persisted {
+        for mut item in persisted {
             let invalid_remote = item
                 .summary
                 .remote_id
@@ -1295,9 +1475,15 @@ impl ChatState {
                 .map(|rid| !is_valid_remote_conversation_id(rid))
                 .unwrap_or(false);
             let bad_title = is_disallowed_conversation_title(&item.summary.title);
-            if invalid_remote || bad_title {
+            // 21 günden (3 haftadan) eski sabitlenmemiş yerel önbellek kayıtlarını otomatik temizle
+            // (Google sunucusuna dokunmaz, yalnızca yerel disk önbelleğini sadeleştirir)
+            let expired = is_local_cache_entry_expired(&item.summary, now);
+            if invalid_remote || bad_title || expired {
                 purged_any = true;
                 continue;
+            }
+            if item.summary.cached_at.is_none() {
+                item.summary.cached_at = Some(item.summary.updated_at);
             }
 
             let messages = item
@@ -1318,6 +1504,7 @@ impl ChatState {
                         entrance,
                         reveal_head: None,
                         reveal_velocity: 0.0,
+                        cached_layout_height: None,
                     }
                 })
                 .collect();
@@ -1704,6 +1891,9 @@ mod tests {
                     updated_at: Utc::now(),
                     pinned: false,
                     preview: String::new(),
+                    remote_order: None,
+                    cached_at: Some(Utc::now()),
+                    last_accessed_at: None,
                 },
                 messages: vec![],
             },
@@ -1715,6 +1905,9 @@ mod tests {
                     updated_at: Utc::now(),
                     pinned: false,
                     preview: String::new(),
+                    remote_order: None,
+                    cached_at: Some(Utc::now()),
+                    last_accessed_at: None,
                 },
                 messages: vec![],
             },
@@ -1726,6 +1919,9 @@ mod tests {
                     updated_at: Utc::now(),
                     pinned: false,
                     preview: String::new(),
+                    remote_order: None,
+                    cached_at: Some(Utc::now()),
+                    last_accessed_at: None,
                 },
                 messages: vec![],
             },
@@ -1826,5 +2022,235 @@ mod tests {
             chat.begin_load_more_conversations().is_none(),
             "has_more = false iken tekrar tekrar istek atılmamalı"
         );
+    }
+
+    #[test]
+    fn preserves_exact_gemini_order_and_app_titled_chats_with_50_items() {
+        let mut chat = ChatState::new();
+
+        // Disk önbelleğinden gelmiş eski bir sohbetin daha yeni bir zaman damgası olsa bile
+        // canlı Gemini sırasının önüne atlamamalı
+        let mut stale_cached = Conversation::from_remote(
+            "stale_cached_9999".into(),
+            "Eski Önbellek Sohbeti".into(),
+            false,
+        );
+        stale_cached.summary.updated_at = Utc::now() + chrono::Duration::hours(2);
+        chat.conversations.push(stale_cached);
+
+        // 5 sabitlenmiş sohbet + hemen altında "Windowsta Gemini Uygulaması 2" + 44 sohbet = 50 sohbet
+        let mut remote_50 = Vec::with_capacity(50);
+        for i in 1..=5 {
+            remote_50.push(RemoteConversationItem {
+                remote_id: format!("pinned_id_{i:06}"),
+                title: format!("Sabitli {i}"),
+                pinned: true,
+            });
+        }
+        remote_50.push(RemoteConversationItem {
+            remote_id: "win_gem_app_0002".into(),
+            title: "Windowsta Gemini Uygulaması 2".into(),
+            pinned: false,
+        });
+        for i in 7..=50 {
+            remote_50.push(RemoteConversationItem {
+                remote_id: format!("recent_id_{i:06}"),
+                title: format!("Sohbet {i}"),
+                pinned: false,
+            });
+        }
+
+        let added = chat.merge_remote_conversations(remote_50);
+        assert_eq!(added, 50);
+
+        let ordered_remote_titles: Vec<&str> = chat
+            .conversations
+            .iter()
+            .filter(|c| c.summary.remote_id.is_some())
+            .map(|c| c.summary.title.as_str())
+            .collect();
+
+        assert_eq!(ordered_remote_titles.len(), 51);
+        assert_eq!(ordered_remote_titles[0], "Sabitli 1");
+        assert_eq!(ordered_remote_titles[4], "Sabitli 5");
+        assert_eq!(
+            ordered_remote_titles[5], "Windowsta Gemini Uygulaması 2",
+            "5 sabitlenmiş sohbetin hemen altında eksiksiz korunmalı"
+        );
+        assert_eq!(ordered_remote_titles[6], "Sohbet 7");
+        assert_eq!(ordered_remote_titles[49], "Sohbet 50");
+        assert_eq!(
+            ordered_remote_titles[50], "Eski Önbellek Sohbeti",
+            "Canlı listede olmayan eski önbellek kaydı canlı 50 sohbetin altına itilmeli"
+        );
+    }
+
+    #[test]
+    fn dpapi_cache_purges_entries_older_than_21_days_and_supports_stale_while_revalidate() {
+        let now = Utc::now();
+        let old_ts = now - chrono::Duration::days(22);
+        let fresh_ts = now - chrono::Duration::days(5);
+
+        let mut chat = ChatState::new();
+        // 1. 22 günlük sabitlenmemiş eski sohbet -> yerel önbellekten otomatik temizlenmeli
+        let mut expired_chat =
+            Conversation::from_remote("expired_old_0001".into(), "22 Günlük Eski".into(), false);
+        expired_chat.summary.updated_at = old_ts;
+        expired_chat.summary.cached_at = Some(old_ts);
+        expired_chat.summary.last_accessed_at = Some(old_ts);
+        expired_chat
+            .messages
+            .push(ChatMessage::loaded_from_history(MessageRole::User, "eski"));
+
+        // 2. 22 günlük AMA SABİTLENMİŞ sohbet -> kesinlikle korunmalı
+        let mut old_pinned =
+            Conversation::from_remote("pinned_old_00002".into(), "Eski Sabitli".into(), true);
+        old_pinned.summary.updated_at = old_ts;
+        old_pinned.summary.cached_at = Some(old_ts);
+        old_pinned.summary.last_accessed_at = Some(old_ts);
+
+        // 3. 5 günlük taze sohbet (mesajlarıyla önbellekte) -> anında açılıp SWR ile doğrulanmalı
+        let mut recent_chat =
+            Conversation::from_remote("recent_swr_00003".into(), "Taze Sohbet".into(), false);
+        recent_chat.summary.updated_at = fresh_ts;
+        recent_chat.summary.cached_at = Some(fresh_ts);
+        recent_chat.summary.last_accessed_at = Some(fresh_ts);
+        recent_chat.messages.push(ChatMessage::loaded_from_history(
+            MessageRole::User,
+            "Merhaba",
+        ));
+        recent_chat.messages.push(ChatMessage::loaded_from_history(
+            MessageRole::Assistant,
+            "Selam!",
+        ));
+
+        chat.conversations.push(expired_chat);
+        chat.conversations.push(old_pinned);
+        chat.conversations.push(recent_chat);
+
+        let run_id = Uuid::new_v4();
+        let enc_path = std::env::temp_dir().join(format!("gemini_swr_21d_{run_id}.bin"));
+        let legacy_path = std::env::temp_dir().join(format!("gemini_swr_21d_{run_id}.json"));
+
+        chat.save_local_history(&enc_path, &legacy_path, true);
+
+        let mut reloaded = ChatState::new();
+        reloaded.load_local_history(&enc_path, &legacy_path, true);
+
+        let titles: Vec<&str> = reloaded
+            .conversations
+            .iter()
+            .filter(|c| c.summary.remote_id.is_some())
+            .map(|c| c.summary.title.as_str())
+            .collect();
+        assert!(
+            !titles.contains(&"22 Günlük Eski"),
+            "21 günden eski sabitlenmemiş önbellek otomatik silinmeli"
+        );
+        assert!(
+            titles.contains(&"Eski Sabitli"),
+            "Sabitlenmiş sohbetler 21 gün geçse bile yerel önbellekte korunmalı"
+        );
+        assert!(titles.contains(&"Taze Sohbet"));
+
+        // Stale-while-revalidate: önbellekli sohbete tıklayınca yükleme ekranı açılmadan mesajlar anında görünür
+        let (req1, rid1) = reloaded
+            .begin_select_conversation("remote:recent_swr_00003")
+            .unwrap();
+        assert_eq!(rid1, "recent_swr_00003");
+        assert!(!reloaded.active_conversation().loading_history);
+        assert_eq!(reloaded.active_conversation().messages.len(), 2);
+
+        // Arka plandan birebir aynı veri gelince content_changed == false olmalı (titreme/kayma yok)
+        let same_out = reloaded
+            .accept_loaded_conversation(
+                req1,
+                "recent_swr_00003",
+                Some("Taze Sohbet".into()),
+                vec![
+                    RemoteConversationTurn {
+                        is_user: true,
+                        markdown: "Merhaba".into(),
+                        image_urls: vec![],
+                    },
+                    RemoteConversationTurn {
+                        is_user: false,
+                        markdown: "Selam!".into(),
+                        image_urls: vec![],
+                    },
+                ],
+            )
+            .unwrap();
+        assert!(!same_out.had_loading_screen);
+        assert!(!same_out.content_changed);
+
+        // Yeni bir mesaj eklendiyse fark sessizce güncellenmeli (content_changed == true)
+        let (req2, _) = reloaded
+            .begin_select_conversation("remote:recent_swr_00003")
+            .unwrap();
+        let diff_out = reloaded
+            .accept_loaded_conversation(
+                req2,
+                "recent_swr_00003",
+                Some("Taze Sohbet".into()),
+                vec![
+                    RemoteConversationTurn {
+                        is_user: true,
+                        markdown: "Merhaba".into(),
+                        image_urls: vec![],
+                    },
+                    RemoteConversationTurn {
+                        is_user: false,
+                        markdown: "Selam! Güncel yanıt.".into(),
+                        image_urls: vec![],
+                    },
+                ],
+            )
+            .unwrap();
+        assert!(diff_out.content_changed);
+        assert_eq!(
+            reloaded.active_conversation().messages[1].raw_content(),
+            "Selam! Güncel yanıt."
+        );
+
+        let _ = std::fs::remove_file(&enc_path);
+        let _ = std::fs::remove_file(&legacy_path);
+    }
+
+    #[test]
+    fn pagination_scales_past_100_and_tolerates_single_transient_empty_page() {
+        let mut chat = ChatState::new();
+        let make_batch = |n: usize| -> Vec<RemoteConversationItem> {
+            (1..=n)
+                .map(|i| RemoteConversationItem {
+                    remote_id: format!("chat_scale_{i:05}"),
+                    title: format!("Sohbet {i}"),
+                    pinned: i <= 3,
+                })
+                .collect()
+        };
+
+        assert_eq!(chat.merge_remote_conversations(make_batch(50)), 50);
+
+        // Geçici boş bir sayfa (has_more=true) geldiğinde erken kapanmamalı
+        let req_transient = chat.begin_load_more_conversations().unwrap();
+        chat.accept_more_conversations_page(req_transient, make_batch(50), 0, true);
+        assert!(
+            chat.has_more_conversations,
+            "Tek bir geçici boş sayfada has_more hemen false olmamalı"
+        );
+
+        // Kullanıcı aşağı kaydırdıkça 110 sohbete kadar kesintisiz çıkabilmeli
+        chat.last_load_more_finished_at = None;
+        let req_more = chat.begin_load_more_conversations().unwrap();
+        let changed = chat.accept_more_conversations_page(req_more, make_batch(110), 60, true);
+        assert!(changed);
+        assert!(chat.has_more_conversations);
+        let total = chat
+            .conversations
+            .iter()
+            .filter(|c| c.summary.remote_id.is_some())
+            .count();
+        assert_eq!(total, 110);
     }
 }

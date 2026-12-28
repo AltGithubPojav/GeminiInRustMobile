@@ -136,15 +136,15 @@ pub fn render_chat_view(
         .auto_shrink([false, false])
         .stick_to_bottom(chat.stick_to_bottom && !is_history_loading && !has_load_error);
 
-    let scroll_out = scroll.show(ui, |ui| {
+    let scroll_out = scroll.show_viewport(ui, |ui, viewport| {
         ui.set_min_width(avail_w);
         if transition_opacity < 0.999 {
             ui.multiply_opacity(transition_opacity);
         }
+        let origin_y = ui.cursor().top();
         ui.add_space(22.0 + transition_slide_y.max(0.0));
 
         let active_elapsed = chat.active_stream.as_ref().map(|s| s.elapsed_secs());
-        let conv = chat.active_conversation();
 
         if is_history_loading {
             ui.horizontal(|ui| {
@@ -165,20 +165,53 @@ pub fn render_chat_view(
             return;
         }
 
-        if let Some(err_text) = conv.load_error.as_deref() {
-            if conv.messages.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.add_space(side_margin);
-                    ui.vertical(|ui| {
-                        ui.set_width(content_width);
-                        render_history_load_error(ui, err_text, lang, colors, typo, &mut actions);
-                    });
+        if has_load_error {
+            let err_text = chat
+                .active_conversation()
+                .load_error
+                .clone()
+                .unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.add_space(side_margin);
+                ui.vertical(|ui| {
+                    ui.set_width(content_width);
+                    render_history_load_error(ui, &err_text, lang, colors, typo, &mut actions);
                 });
-                return;
-            }
+            });
+            return;
         }
 
-        for msg in &conv.messages {
+        let overscan = 420.0;
+        let vis_top = viewport.top() - overscan;
+        let vis_bot = viewport.bottom() + overscan;
+
+        let conv = chat.active_conversation_mut();
+        for msg in &mut conv.messages {
+            let msg_top = ui.cursor().top() - origin_y;
+            let is_settled = msg.status == MessageStatus::Complete
+                && msg.reveal_head.is_none()
+                && !msg.entrance.is_moving()
+                && !msg
+                    .attachments
+                    .iter()
+                    .any(|id| registry.get(*id).map(|a| a.is_loading()).unwrap_or(false));
+
+            // Uzun sohbetlerde görünür pencerenin dışındaki sabitlenmiş mesajların ağır
+            // Markdown/widget düzenini atla; ölçülmüş kesin yüksekliği koruyarak 0 sıçrama sağla.
+            if is_settled {
+                if let Some((cached_w, cached_h)) = msg.cached_layout_height {
+                    if (cached_w - content_width).abs() <= 2.0
+                        && cached_h > 4.0
+                        && (msg_top + cached_h < vis_top || msg_top > vis_bot)
+                    {
+                        ui.allocate_space(Vec2::new(avail_w, cached_h));
+                        ui.add_space(26.0);
+                        continue;
+                    }
+                }
+            }
+
+            let before_y = ui.cursor().top();
             ui.horizontal(|ui| {
                 ui.add_space(side_margin);
                 ui.vertical(|ui| {
@@ -201,6 +234,10 @@ pub fn render_chat_view(
                     );
                 });
             });
+            let measured_h = (ui.cursor().top() - before_y).max(0.0);
+            if is_settled && measured_h > 4.0 {
+                msg.cached_layout_height = Some((content_width, measured_h));
+            }
             ui.add_space(26.0);
         }
 
@@ -510,9 +547,14 @@ fn render_message_turn(
     typo: Md3Typography,
     actions: &mut Vec<ChatViewAction>,
 ) {
-    let slide_pad = ((1.0 - msg.entrance.value) * 8.0).max(0.0);
-    if slide_pad > 0.25 {
+    let ent_t = msg.entrance.value.clamp(0.0, 1.0);
+    let ent_eased = 1.0 - (1.0 - ent_t).powi(3);
+    let slide_pad = ((1.0 - ent_eased) * 10.0).max(0.0);
+    if slide_pad > 0.2 {
         ui.add_space(slide_pad);
+    }
+    if ent_eased < 0.995 {
+        ui.multiply_opacity(0.22 + 0.78 * ent_eased);
     }
 
     match msg.role {
@@ -851,7 +893,9 @@ fn render_single_photo_tile(
                 }
             }
 
-            AttachmentState::Queued | AttachmentState::Loading { .. } => {
+            AttachmentState::Queued
+            | AttachmentState::Loading { .. }
+            | AttachmentState::Evicted { .. } => {
                 let (rect, _) = ui.allocate_exact_size(tile_size, Sense::hover());
                 ui.painter()
                     .rect_filled(rect, CornerRadius::same(16), colors.surface_container);

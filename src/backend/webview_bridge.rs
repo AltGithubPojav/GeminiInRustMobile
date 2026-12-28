@@ -99,6 +99,8 @@ pub enum BridgeCommand {
 #[derive(Debug)]
 pub enum BridgeEvent {
     StatusChanged(BridgeStatus),
+    /// WebView gerçekten `accounts.google.*` / `consent.google.*` giriş ekranına yönlendi.
+    AuthRedirectRequired,
     AuthWindowVisibilityChanged(bool),
     StreamStarted {
         #[allow(dead_code)]
@@ -375,6 +377,8 @@ enum IncomingWebMessage {
         added_count: usize,
         #[serde(default)]
         has_more: bool,
+        #[serde(default)]
+        diagnostic: Option<String>,
     },
     ConversationLoaded {
         #[serde(default)]
@@ -445,6 +449,10 @@ enum IncomingWebMessage {
     },
     AuthState {
         authenticated: bool,
+        #[serde(default)]
+        hard_redirect: bool,
+        #[serde(default)]
+        confirmed_unauth: bool,
     },
 }
 
@@ -499,6 +507,26 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
       }
     } catch (_) {}
   };
+
+  // Yalnızca sayfalama sırasında Gemini'nin gerçekten ağ isteği atıp atmadığını ölçen
+  // salt-okunur tamsayı sayacı (istek/yanıt içeriğine veya başlıklara kesinlikle dokunmaz)
+  let bridgeNetActivityCount = 0;
+  try {
+    const origFetch = window.fetch;
+    if (typeof origFetch === 'function') {
+      window.fetch = function(...args) {
+        bridgeNetActivityCount++;
+        return origFetch.apply(this, args);
+      };
+    }
+    const origXhrOpen = typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype && XMLHttpRequest.prototype.open;
+    if (typeof origXhrOpen === 'function') {
+      XMLHttpRequest.prototype.open = function(...args) {
+        bridgeNetActivityCount++;
+        return origXhrOpen.apply(this, args);
+      };
+    }
+  } catch (_) {}
 
   function htmlNodeToMarkdown(node) {
     if (!node) return '';
@@ -581,7 +609,7 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     if (!root) return [];
     const seen = new Set();
     const out = [];
-    root.querySelectorAll('img').forEach((img) => {
+    queryAllDeep('img', root).forEach((img) => {
       const src = img.currentSrc || img.getAttribute('src') || '';
       if (!src || seen.has(src)) return;
       if (src.startsWith('data:image/svg') || (img.naturalWidth > 0 && img.naturalWidth < 28)) return;
@@ -593,7 +621,7 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
 
   function currentRemoteIdFromUrl() {
     try {
-      const m = (location.pathname || '').match(/\/app\/([a-zA-Z0-9_-]{4,})/);
+      const m = (location.pathname || '').match(/(?:\/u\/\d+)?\/app\/([a-zA-Z0-9_-]{4,})/);
       return m ? m[1] : null;
     } catch (_) {
       return null;
@@ -603,8 +631,13 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
   function findSidebarTitleForRemoteId(remoteId) {
     if (!remoteId) return null;
     try {
-      const listRoot = findConversationListContainer();
-      const candidates = listRoot.querySelectorAll('a[href*="/app/"], [data-test-id="conversation"]');
+      if (typeof discoveredConversations !== 'undefined' && discoveredConversations.has(remoteId)) {
+        const cached = discoveredConversations.get(remoteId);
+        if (cached && cached.title && !isDisallowedConversationTitle(cached.title)) {
+          return cached.title;
+        }
+      }
+      const candidates = collectSidebarConversationCandidates();
       for (const el of candidates) {
         if (isDisallowedConversationElement(el)) continue;
         if (extractConversationIdFromElement(el) === remoteId) {
@@ -897,8 +930,15 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
   }
 
   let lastProfileHash = '';
-  function syncUserProfile() {
+  let lastProfileSyncMs = 0;
+  function syncUserProfile(force) {
     try {
+      const nowMs = Date.now();
+      // Profil zaten senkronlandıysa boşta gereksiz body.innerText taraması yapma (30 sn sakinlik)
+      if (!force && lastProfileHash && (nowMs - lastProfileSyncMs) < 30000) {
+        return;
+      }
+      lastProfileSyncMs = nowMs;
       const avatarImg = findProfileAvatarImage();
       let avatarUrl = avatarImg ? upgradeAvatarResolution(avatarImg.currentSrc || avatarImg.getAttribute('src') || '') : null;
       let displayName = '';
@@ -975,26 +1015,64 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
   }
 
   // -------------------------------------------------------------------------
-  // 3. Gerçek Sohbet Geçmişi (Hesap/Sistem Öğelerinden İzole Kesin Tarama)
+  // 3. Gerçek Sohbet Geçmişi (Eksiksiz Tarama, Birebir Sıra ve 50+ Dış Çekmece Kaydırma)
   // -------------------------------------------------------------------------
+  const INITIAL_HISTORY_TARGET = 50;
   let lastConvHash = '';
   let triedExpandingNav = false;
+  const discoveredConversations = new Map();
+  let discoveredNextOrder = 0;
 
   const RESERVED_APP_ROUTES = new Set([
     'settings', 'activity', 'myactivity', 'accounts', 'account', 'profile',
     'download', 'extensions', 'servicelogin', 'privacy', 'updates', 'gems', 'helpcenter'
   ]);
 
-  function findConversationListContainer() {
-    return (
-      queryOneDeep('conversations-list', document) ||
-      queryOneDeep('[data-test-id="all-conversations"]', document) ||
-      queryOneDeep('.conversations-container', document) ||
-      queryOneDeep('.conversation-items-container', document) ||
-      queryOneDeep('side-navigation-v2', document) ||
-      queryOneDeep('bard-sidenav', document) ||
-      document
+  /// Öğenin YALNIZCA gerçek sohbet mesajı veya yazma kutusu içinde olup olmadığını belirler.
+  /// KRİTİK: Güncel `lr26` Gemini DOM'unda `<side-navigation-v2>` 0x0 boyutundadır ve
+  /// gerçek sol kenar çubuğu `<bard-sidenav-content>` / `<chat-window>` / `<main>` içinde
+  /// render edilebilir; bu dış kabuklar ASLA dışlama listesine alınmaz!
+  function isInsideChatTurnOrComposer(el) {
+    if (!el) return false;
+    return !!closestAcrossShadow(
+      el,
+      'user-query, model-response, message-content, response-container, input-container, rich-textarea, [data-test-id="user-query"], [data-test-id="model-response"], [data-message-author-role]'
     );
+  }
+
+  /// Öğenin görsel olarak sol kenar çubuğu sütununda olup olmadığını doğrular;
+  /// orta/sağ ana sohbet alanındaki olası `/app/...` metin bağlantılarını eler.
+  function isElementInLeftSidebarBand(el) {
+    if (!el || !el.getBoundingClientRect) return true;
+    try {
+      const r = el.getBoundingClientRect();
+      if (!r || (r.width === 0 && r.height === 0)) return true;
+      const maxLeft = Math.max(460, Math.round((window.innerWidth || 1280) * 0.42));
+      return r.left < maxLeft && r.width <= 560;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function parseConversationIdFromHref(href) {
+    if (!href) return null;
+    const hlow = href.toLowerCase();
+    if (
+      hlow.includes('accounts.google.com') ||
+      hlow.includes('myactivity.google.com') ||
+      hlow.includes('policies.google.com') ||
+      hlow.includes('support.google.com') ||
+      hlow.includes('one.google.com') ||
+      hlow.startsWith('mailto:')
+    ) {
+      return null;
+    }
+    const pathOnly = href.replace(/^https?:\/\/[^/]+/i, '').split(/[?#]/)[0];
+    const m = pathOnly.match(/^(?:\/u\/\d+)?\/app\/([a-zA-Z0-9_-]{8,128})$/);
+    if (!m) return null;
+    const id = m[1];
+    if (RESERVED_APP_ROUTES.has(id.toLowerCase())) return null;
+    return id;
   }
 
   function isDisallowedConversationTitle(text) {
@@ -1015,35 +1093,25 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     ) {
       return true;
     }
-    return /^(yeni sohbet|new chat|yeni not defteri|not defterleri|daha fazla|show more|tümü|all|etkinlik|activity|ayarlar|settings|yardım|help|gizlilik|privacy|geri bildirim gönder|send feedback|kullanım sınırları|oturum aç|sign in|giriş yap)$/i.test(low);
+    // Yalnızca tam arayüz/sistem menü etiketlerini ele; "Windowsta Gemini Uygulaması 2" gibi
+    // gerçek sohbet başlıkları kesinlikle elenmez!
+    return /^(yeni sohbet|new chat|yeni not defteri|not defterleri|notebooks|kitaplık|library|resimler|images|daha fazla|show more|tümü|all|все|etkinlik|activity|ayarlar|settings|yardım|help|gizlilik|privacy|geri bildirim gönder|send feedback|kullanım sınırları|oturum aç|sign in|giriş yap)$/i.test(low);
   }
 
   function isDisallowedConversationElement(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return true;
+    if (isInsideChatTurnOrComposer(el)) return true;
+    if (!isElementInLeftSidebarBand(el)) return true;
 
     const href = (el.getAttribute('href') || '').trim();
-    if (href) {
-      const hlow = href.toLowerCase();
-      if (
-        hlow.includes('accounts.google.com') ||
-        hlow.includes('myactivity.google.com') ||
-        hlow.includes('policies.google.com') ||
-        hlow.includes('support.google.com') ||
-        hlow.includes('one.google.com') ||
-        hlow.startsWith('mailto:')
-      ) {
-        return true;
-      }
-      // href varsa mutlaka geçerli /app/<en_az_8_karakter> biçiminde olmalı
-      const pathOnly = href.replace(/^https?:\/\/[^/]+/i, '').split(/[?#]/)[0];
-      if (!/^\/app\/[a-zA-Z0-9_-]{8,128}$/.test(pathOnly)) {
-        return true;
-      }
+    if (href && !parseConversationIdFromHref(href)) {
+      return true;
     }
 
     // Profil, hesap, footer, ayar veya etkinlik kapsayıcılarını kesin dışla
     if (
-      el.closest(
+      closestAcrossShadow(
+        el,
         'footer, header, [data-test-id*="account" i], [data-test-id*="profile" i], [data-test-id*="settings" i], [data-test-id*="activity" i], [aria-label*="Google Hesabı" i], [aria-label*="Google Account" i]'
       )
     ) {
@@ -1051,7 +1119,7 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     }
 
     // İçinde Google profil avatarı barındıran hiçbir düğüm sohbet değildir
-    const avatarImg = el.querySelector('img[src*="googleusercontent.com/a/"], img[src*="googleusercontent.com/a-/"], img[src*="googleusercontent.com/ogw/"]');
+    const avatarImg = el.querySelector && el.querySelector('img[src*="googleusercontent.com/a/"], img[src*="googleusercontent.com/a-/"], img[src*="googleusercontent.com/ogw/"]');
     if (avatarImg) return true;
 
     const aria = el.getAttribute('aria-label') || '';
@@ -1060,12 +1128,34 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     return false;
   }
 
-  function ensureSideNavHydrated() {
-    const existing = document.querySelectorAll('a[href*="/app/"], [data-test-id="conversation"]');
-    if (existing.length > 0 || triedExpandingNav) return;
-    const toggle = document.querySelector(
-      'button[data-test-id="side-nav-menu-button"], button[aria-label*="Ana menü"], button[aria-label*="Main menu"], button[aria-label*="side_nav"]'
+  function findSidebarToggleButton() {
+    const direct = queryOneDeep(
+      'button[data-test-id="side-nav-menu-button"], button[aria-label*="Ana menü" i], button[aria-label*="Main menu" i], button[aria-label*="kenar çubuğ" i], button[aria-label*="sidebar" i], button[aria-label*="Gezinme" i], button[aria-label*="Navigation" i], button[aria-label*="side_nav" i], button[aria-label*="Menüyü genişlet" i], button[aria-label*="Expand menu" i]',
+      document
     );
+    if (direct) return direct;
+
+    // Güncel lr26 arayüzünde sol üstteki 36x36 `side_nav` / `menu` ikon düğmesini yakala
+    const buttons = queryAllDeep('button, [role="button"]', document);
+    for (let i = 0; i < buttons.length; i++) {
+      const btn = buttons[i];
+      if (!btn || isInsideChatTurnOrComposer(btn)) continue;
+      const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : null;
+      if (!r || r.width < 16 || r.width > 64 || r.height < 16 || r.height > 64 || r.left > 380 || r.top > 120) {
+        continue;
+      }
+      const raw = (btn.textContent || '').trim().toLowerCase();
+      if (raw === 'side_nav' || raw === 'menu' || raw === 'dock_to_right' || raw === 'left_panel_open' || raw === 'menu_open') {
+        return btn;
+      }
+    }
+    return null;
+  }
+
+  function ensureSideNavHydrated() {
+    const existing = collectSidebarConversationCandidates();
+    if (existing.length > 0 || triedExpandingNav) return;
+    const toggle = findSidebarToggleButton();
     if (toggle) {
       triedExpandingNav = true;
       toggle.click();
@@ -1073,42 +1163,116 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     }
   }
 
+  /// Tek bir sohbet satırının en dar kapsayıcısını bulur; birden fazla sohbet içeren
+  /// ortak listeye çıkıp pin durumunun komşu satırlara sızmasını kesinlikle önler.
+  function findSingleConversationRow(el) {
+    if (!el) return null;
+    let row = el;
+    let cur = parentAcrossShadow(el);
+    for (let d = 0; d < 4 && cur && cur !== document.body && cur !== document.documentElement; d++) {
+      if (isInsideChatTurnOrComposer(cur)) break;
+      let convCount = 0;
+      try {
+        convCount = cur.querySelectorAll(
+          'a[href*="/app/"], [data-test-id="conversation"], [data-test-id="conversation-item"], [data-conversation-id]'
+        ).length;
+      } catch (_) {
+        convCount = 2;
+      }
+      if (convCount <= 1) {
+        row = cur;
+        const tag = (cur.tagName || '').toLowerCase();
+        const role = (cur.getAttribute && cur.getAttribute('role')) || '';
+        const tid = (cur.getAttribute && cur.getAttribute('data-test-id')) || '';
+        if (tag === 'li' || role === 'listitem' || tid === 'conversation' || tid === 'conversation-item') {
+          break;
+        }
+      } else {
+        break;
+      }
+      cur = parentAcrossShadow(cur);
+    }
+    return row;
+  }
+
   function isElementPinned(el) {
     if (!el) return false;
-    const row = el.closest('[data-test-id="conversation"], li, div[role="listitem"], .conversation-items-container > *') || el.parentElement;
+    if (closestAcrossShadow(el, '[data-test-id*="pinned" i], .pinned-conversations')) {
+      return true;
+    }
+    const row = findSingleConversationRow(el);
     if (!row) return false;
-    const pinIcon = row.querySelector(
-      'mat-icon[fonticon*="keep"], mat-icon[fonticon*="pin"], [data-mat-icon-name*="pin"], [data-mat-icon-name*="keep"], [aria-label*="Sabitlen"], [aria-label*="Pinned"], [aria-label*="Pin"]'
+    const pinIcon = row.querySelector && row.querySelector(
+      'mat-icon[fonticon*="keep" i], mat-icon[fonticon*="pin" i], [data-mat-icon-name*="pin" i], [data-mat-icon-name*="keep" i], [aria-label*="Sabitlen" i], [aria-label*="Pinned" i], [aria-label*="Sabitlemeyi kaldır" i], [aria-label*="Unpin" i]'
     );
     if (pinIcon) return true;
-    const html = row.innerHTML || '';
-    if (/push_pin|keep_pin|pin_icon|sabitlendi/i.test(html)) return true;
+
+    // Güncel Base UI / lr26 Material Symbols pin ikonları (<span aria-hidden="true">keep</span> / push_pin)
+    if (row.querySelectorAll) {
+      const iconSpans = row.querySelectorAll('[aria-hidden="true"], .google-symbols, [class*="material-symbols"], [class*="material-icons"], mat-icon');
+      for (const sp of iconSpans) {
+        const glyph = (sp.textContent || '').trim().toLowerCase();
+        if (glyph === 'keep' || glyph === 'keep_filled' || glyph === 'keep_pin' || glyph === 'push_pin' || glyph === 'pin') {
+          return true;
+        }
+      }
+    }
     return false;
   }
 
   function extractConversationIdFromElement(el) {
     if (!el || isDisallowedConversationElement(el)) return null;
 
+    // 1. Doğrudan href (/app/<id> ve /u/<n>/app/<id>)
     const href = (el.getAttribute('href') || '').trim();
     if (href) {
-      const pathOnly = href.replace(/^https?:\/\/[^/]+/i, '').split(/[?#]/)[0];
-      const m = pathOnly.match(/^\/app\/([a-zA-Z0-9_-]{8,128})$/);
-      if (m && !RESERVED_APP_ROUTES.has(m[1].toLowerCase())) {
-        return m[1];
-      }
-      return null;
+      return parseConversationIdFromHref(href);
     }
 
-    // Yalnızca gerçek [data-test-id="conversation"] öğesinin kendi özniteliklerinden ID oku
-    if (el.getAttribute('data-test-id') === 'conversation') {
-      const dataId = (el.getAttribute('data-conversation-id') || el.getAttribute('data-id') || '').trim();
-      if (/^[a-zA-Z0-9_-]{8,128}$/.test(dataId) && !RESERVED_APP_ROUTES.has(dataId.toLowerCase())) {
-        return dataId;
+    // 2. Satır kapsayıcısı içindeki alt <a> bağlantısı
+    const childLink = el.querySelector && el.querySelector('a[href*="/app/"]');
+    if (childLink) {
+      const id = parseConversationIdFromHref((childLink.getAttribute('href') || '').trim());
+      if (id) return id;
+    }
+
+    // 3. Veri öznitelikleri ve jslog (aktif/seçili satır veya button-tabanlı satırlar dahil)
+    const inspectAttrs = (node) => {
+      if (!node || !node.getAttribute) return null;
+      for (const attr of ['data-conversation-id', 'data-id', 'data-item-id']) {
+        const val = (node.getAttribute(attr) || '').trim();
+        if (/^[a-zA-Z0-9_-]{8,128}$/.test(val) && !RESERVED_APP_ROUTES.has(val.toLowerCase())) {
+          return val;
+        }
       }
-      const jslog = el.getAttribute('jslog') || '';
-      const jm = jslog.match(/"c_([a-zA-Z0-9_-]{8,128})"/);
+      const jslog = node.getAttribute('jslog') || '';
+      const jm = jslog.match(/(?:"|'|\\"|\[|,|\s)c_([a-zA-Z0-9_-]{8,128})/);
       if (jm && !RESERVED_APP_ROUTES.has(jm[1].toLowerCase())) {
         return jm[1];
+      }
+      return null;
+    };
+
+    const directId = inspectAttrs(el);
+    if (directId) return directId;
+
+    const row = findSingleConversationRow(el);
+    if (row && row !== el) {
+      const rowId = inspectAttrs(row);
+      if (rowId) return rowId;
+    }
+
+    // 4. WebView2'de o an açık/aktif olan sohbetin href'i kaldırıldıysa URL'deki aktif kimlikle eşleştir
+    const isMarkedActive =
+      el.getAttribute('aria-current') === 'page' ||
+      el.getAttribute('aria-selected') === 'true' ||
+      el.hasAttribute('data-active') ||
+      el.hasAttribute('data-selected') ||
+      (el.classList && (el.classList.contains('selected') || el.classList.contains('active')));
+    if (isMarkedActive) {
+      const activeId = currentRemoteIdFromUrl();
+      if (activeId && /^[a-zA-Z0-9_-]{8,128}$/.test(activeId) && !RESERVED_APP_ROUTES.has(activeId.toLowerCase())) {
+        return activeId;
       }
     }
 
@@ -1117,98 +1281,298 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
 
   function cleanConversationTitle(el) {
     if (!el) return '';
-    // Başlığı YALNIZCA bu sohbet satırının kendi başlık düğümünden oku; asla aria-label'dan türetme!
-    const titleNode = el.querySelector('.conversation-title, [data-test-id="conversation-title"], .gds-label-l');
-    const cleanLines = titleNode ? extractCleanTextLines(titleNode) : extractCleanTextLines(el);
+    // Başlığı YALNIZCA bu sohbet satırının kendi metin düğümlerinden oku; asla hesap aria-label'ından türetme!
+    const titleNode = el.querySelector && el.querySelector('.conversation-title, [data-test-id="conversation-title"], .gds-label-l');
+    let cleanLines = titleNode ? extractCleanTextLines(titleNode) : extractCleanTextLines(el);
+    if (cleanLines.length === 0) {
+      cleanLines = titleNode ? extractFlexibleTextLines(titleNode) : extractFlexibleTextLines(el);
+    }
     for (const line of cleanLines) {
-      if (/^(more_vert|keep|push_pin|daha fazla|sabitlendi|pinned)$/i.test(line)) continue;
+      if (/^(more_vert|keep|keep_filled|push_pin|daha fazla|sabitlendi|pinned|okunmadı|unread)$/i.test(line)) continue;
       if (isDisallowedConversationTitle(line)) continue;
       return line;
     }
     return '';
   }
 
-  function collectConversationItems() {
+  /// Tüm sol kenar çubuğu bölümlerindeki (sabitlenmiş + tümü + aktif/seçili satır) sohbet öğelerini
+  /// DOM sırasıyla toplar; tek bir ilk `conversations-list` konteyneriyle sınırlı kalmaz.
+  function collectSidebarConversationCandidates() {
+    const raw = queryAllDeep(
+      'a[href*="/app/"], [data-test-id="conversation"], [data-test-id="conversation-item"], [data-conversation-id], [aria-current="page"]',
+      document
+    );
+    return raw.filter((el) => !isDisallowedConversationElement(el));
+  }
+
+  function collectVisibleConversationItems() {
     const seen = new Set();
     const items = [];
-
-    // Gerçek Gemini kenar çubuğundaki "Tümü" (All) altındaki sohbet bağlantı/öğelerini
-    // (Shadow DOM dahil) tara; hesap/profil/footer öğeleri kesin olarak dışlanır.
-    const listRoot = findConversationListContainer();
-    const candidates = queryAllDeep('a[href*="/app/"], [data-test-id="conversation"]', listRoot);
+    const candidates = collectSidebarConversationCandidates();
 
     for (const el of candidates) {
-      if (isDisallowedConversationElement(el)) continue;
       const id = extractConversationIdFromElement(el);
       if (!id || seen.has(id)) continue;
       const title = cleanConversationTitle(el);
       if (!title || isDisallowedConversationTitle(title)) continue;
       seen.add(id);
       items.push({ id, title, pinned: isElementPinned(el) });
-      if (items.length >= 500) break;
+      if (items.length >= 2000) break;
     }
     return items;
   }
 
-  function findSidebarScrollContainers() {
-    const out = [];
-    const seen = new Set();
-    const addIfScrollable = (el, requireOverflow) => {
-      if (!el || seen.has(el) || el === document.body || el === document.documentElement) return;
-      try {
-        const st = window.getComputedStyle(el);
-        const oy = st.overflowY || st.overflow || '';
-        const hasScrollStyle = oy === 'auto' || oy === 'scroll' || oy === 'overlay';
-        const hasOverflow = el.scrollHeight > el.clientHeight + 4;
-        if ((hasScrollStyle && hasOverflow) || (!requireOverflow && hasOverflow) || (hasScrollStyle && el.scrollHeight > 120)) {
-          seen.add(el);
-          out.push(el);
+  function mergeVisibleIntoDiscovered(resetFromTop) {
+    const visible = collectVisibleConversationItems();
+    if (resetFromTop && visible.length > 0) {
+      const prevEntries = Array.from(discoveredConversations.values())
+        .sort((a, b) => a.order - b.order);
+      discoveredConversations.clear();
+      discoveredNextOrder = 0;
+      for (const item of visible) {
+        discoveredConversations.set(item.id, {
+          id: item.id,
+          title: item.title,
+          pinned: item.pinned,
+          order: discoveredNextOrder++
+        });
+      }
+      for (const old of prevEntries) {
+        if (!discoveredConversations.has(old.id)) {
+          discoveredConversations.set(old.id, {
+            id: old.id,
+            title: old.title,
+            pinned: old.pinned,
+            order: discoveredNextOrder++
+          });
         }
+      }
+      return visible.length;
+    }
+
+    let added = 0;
+    for (const item of visible) {
+      const existing = discoveredConversations.get(item.id);
+      if (existing) {
+        if (item.title) existing.title = item.title;
+        existing.pinned = item.pinned;
+      } else {
+        discoveredConversations.set(item.id, {
+          id: item.id,
+          title: item.title,
+          pinned: item.pinned,
+          order: discoveredNextOrder++
+        });
+        added++;
+      }
+    }
+    return added;
+  }
+
+  function getOrderedDiscoveredConversations() {
+    return Array.from(discoveredConversations.values())
+      .sort((a, b) => ((b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)) || (a.order - b.order))
+      .map(({ id, title, pinned }) => ({ id, title, pinned }));
+  }
+
+  function isSidebarCurrentlyOpen() {
+    try {
+      const candidates = collectSidebarConversationCandidates();
+      for (let i = 0; i < Math.min(candidates.length, 6); i++) {
+        const r = candidates[i].getBoundingClientRect ? candidates[i].getBoundingClientRect() : null;
+        if (r && r.width > 40 && r.height > 12 && r.right > 24 && r.left < 460) {
+          return true;
+        }
+      }
+      const markers = queryAllDeep('button, a, h2, h3, nav, [role="navigation"]', document);
+      for (let i = 0; i < markers.length; i++) {
+        const el = markers[i];
+        if (isInsideChatTurnOrComposer(el)) continue;
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (!r || r.width < 40 || r.height < 14 || r.right <= 24 || r.left > 380 || r.width > 540) {
+          continue;
+        }
+        const label = extractCleanTextLines(el).join(' ').trim().toLocaleLowerCase('tr-TR');
+        if (/^(yeni sohbet|new chat|tümü|all|все|not defterleri|notebooks|kitaplık|library)$/.test(label)) {
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  async function ensureAllChatsSectionExpanded() {
+    try {
+      const buttons = queryAllDeep('button, [role="button"]', document);
+      for (let i = 0; i < buttons.length; i++) {
+        const btn = buttons[i];
+        if (!btn || isInsideChatTurnOrComposer(btn)) continue;
+        if (btn.getAttribute('aria-expanded') !== 'false') continue;
+        const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : null;
+        if (!r || r.width < 32 || r.width > 420 || r.left > 380 || r.right <= 24) continue;
+        const label = extractCleanTextLines(btn).join(' ').trim().toLocaleLowerCase('tr-TR');
+        if (/^(tümü|all|все|sohbetler|chats|recent)$/.test(label)) {
+          btn.click();
+          await sleep(220);
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  async function ensureSidebarOpenForScroll() {
+    if (!isSidebarCurrentlyOpen()) {
+      const toggle = findSidebarToggleButton();
+      if (toggle) {
+        try { toggle.click(); } catch (_) {}
+        await waitUntil(() => isSidebarCurrentlyOpen(), 750, 75);
+      }
+    }
+    await ensureAllChatsSectionExpanded();
+    return isSidebarCurrentlyOpen();
+  }
+
+  /// Öğenin `scrollTop` değeri değiştirildiğinde GERÇEKTEN kaydığını kanıtlar
+  /// (`overflow: visible/hidden` yüzünden sahte `scrollHeight > clientHeight` veren kapsayıcıları eler).
+  function verifyElementActuallyScrolls(el) {
+    if (!el || (el.scrollHeight || 0) <= (el.clientHeight || 0) + 8) return false;
+    try {
+      const orig = el.scrollTop;
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (maxScroll <= 4) return false;
+      const probe = orig < maxScroll - 4 ? Math.min(maxScroll, orig + 14) : Math.max(0, orig - 14);
+      el.scrollTop = probe;
+      const moved = Math.abs(el.scrollTop - orig) >= 1;
+      el.scrollTop = orig;
+      return moved;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function wrapsMainChatContent(el) {
+    if (!el || !el.querySelector) return false;
+    try {
+      return !!el.querySelector(
+        'user-query, model-response, rich-textarea, [data-test-id="user-query"], [data-test-id="model-response"]'
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Güncel `lr26` ve klasik Gemini arayüzlerindeki gerçek sol çekmece kaydırma kapsayıcısını
+  /// geometri + içerik + `scrollTop` hareket testiyle kanıtlayarak bulur.
+  function findSidebarScrollContainers() {
+    const candidates = [];
+    const seen = new Set();
+
+    const consider = (el, depthHint) => {
+      if (!el || seen.has(el) || el === document.body || el === document.documentElement) return;
+      if (isInsideChatTurnOrComposer(el)) return;
+      if (wrapsMainChatContent(el)) return;
+      try {
+        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        // Ana sohbet alanını dışla; gerçek sol çekmece dar sol sütundur (x < 420, 120 <= w <= 560, h >= 120)
+        if (!rect || rect.width < 120 || rect.width > 560 || rect.height < 120 || rect.left > 420 || rect.right <= 24) {
+          return;
+        }
+        const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        const st = view.getComputedStyle(el);
+        const oy = (st.overflowY || st.overflow || '').toLowerCase();
+        const hasScrollStyle = oy.includes('auto') || oy.includes('scroll') || oy.includes('overlay');
+        const overflowPx = (el.scrollHeight || 0) - (el.clientHeight || 0);
+        const hasOverflow = overflowPx > 8 && (el.clientHeight || 0) >= 100;
+        if (!hasOverflow && !(hasScrollStyle && (el.scrollHeight || 0) > 180)) return;
+
+        seen.add(el);
+        const provenScrollable = hasOverflow && verifyElementActuallyScrolls(el);
+        const txtSample = (el.textContent || '').slice(0, 800).toLocaleLowerCase('tr-TR');
+        const wrapsHeaderSections =
+          /(kitaplık|library|resimler|images|not defterleri|notebooks|yeni sohbet|new chat)/.test(txtSample) &&
+          /(tümü|all|все)/.test(txtSample);
+        const hasConvs = !!(el.querySelector && el.querySelector('a[href*="/app/"], [data-test-id="conversation"], [data-test-id="conversation-item"], [data-conversation-id]'));
+        const tag = (el.tagName || '').toLowerCase();
+        const isInfiniteScroller = tag === 'infinite-scroller' || (el.getAttribute && el.getAttribute('role') === 'navigation');
+        const score =
+          (provenScrollable ? 3000 : 0) +
+          (hasConvs ? 1200 : 0) +
+          (wrapsHeaderSections ? 800 : 0) +
+          (isInfiniteScroller ? 220 : 0) +
+          (hasOverflow ? 250 : 0) +
+          (hasScrollStyle ? 150 : 0) +
+          Math.min(overflowPx, 3000) * 0.15 +
+          depthHint * 10;
+        candidates.push({ el, score, overflowPx, provenScrollable, hasConvs });
       } catch (_) {}
     };
 
-    // 1. İlk sohbet öğesinden yukarı doğru tüm kaydırılabilir ata kapsayıcıları bul (Shadow DOM dahil)
-    const listRoot = findConversationListContainer();
-    const firstItem = queryOneDeep('a[href*="/app/"], [data-test-id="conversation"]', listRoot);
-    let cur = firstItem ? parentAcrossShadow(firstItem) : listRoot;
-    for (let depth = 0; depth < 14 && cur && cur !== document.body; depth++) {
-      addIfScrollable(cur, true);
-      cur = parentAcrossShadow(cur);
-    }
-
-    // 2. "Tümü" / "All" / "Все" başlığının bulunduğu kapsayıcı zincirini kontrol et
-    const navRoot = queryOneDeep('side-navigation-v2, bard-sidenav, nav', document) || listRoot;
-    if (navRoot) {
-      const buttons = queryAllDeep('button, h2, h3, span, div', navRoot);
-      for (const el of buttons) {
-        if (el.children && el.children.length > 2) continue;
-        const txt = (el.textContent || '').trim().toLocaleLowerCase('tr-TR');
-        if (txt === 'tümü' || txt === 'all' || txt === 'все') {
-          let p = parentAcrossShadow(el);
-          for (let d = 0; d < 6 && p && p !== document.body; d++) {
-            addIfScrollable(p, true);
-            p = parentAcrossShadow(p);
-          }
-          break;
-        }
+    // 1. İlk ve son sohbet öğesinden yukarı doğru 32 katman boyunca tüm sol çekmece atalarını tara
+    const convItems = collectSidebarConversationCandidates();
+    const anchorItems = [];
+    if (convItems.length > 0) anchorItems.push(convItems[0]);
+    if (convItems.length > 1) anchorItems.push(convItems[convItems.length - 1]);
+    for (const anchor of anchorItems) {
+      let cur = parentAcrossShadow(anchor);
+      for (let depth = 1; depth <= 32 && cur && cur !== document.body && cur !== document.documentElement; depth++) {
+        consider(cur, depth);
+        cur = parentAcrossShadow(cur);
       }
     }
 
-    // 3. Bilinen yedek kaydırma kapsayıcıları
+    // 2. "Kitaplık / Resimler / Not defterleri / Tümü / Yeni sohbet" başlıklarını saran sol çekmece atalarını tara
+    const sectionLabels = queryAllDeep('button, a, h2, h3, span', document);
+    let labelHits = 0;
+    for (let i = 0; i < sectionLabels.length; i++) {
+      const el = sectionLabels[i];
+      if (isInsideChatTurnOrComposer(el)) continue;
+      const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!r || r.width < 16 || r.width > 420 || r.left > 380 || r.right <= 24) continue;
+      const txt = extractCleanTextLines(el).join(' ').trim().toLocaleLowerCase('tr-TR');
+      if (/^(kitaplık|library|resimler|images|not defterleri|notebooks|tümü|all|все|библиотека|yeni sohbet|new chat)$/.test(txt)) {
+        let p = parentAcrossShadow(el);
+        for (let d = 1; d <= 20 && p && p !== document.body && p !== document.documentElement; d++) {
+          consider(p, d + 4);
+          p = parentAcrossShadow(p);
+        }
+        labelHits++;
+        if (labelHits >= 5) break;
+      }
+    }
+
+    // 3. Klasik ve Shadow DOM sol menü kaydırıcı adayları
     const fallbackSels = [
       'infinite-scroller',
+      '[role="navigation"]',
       '.overflow-container',
       '.sidenav-with-history-container',
       '[data-test-id="all-conversations"]',
       'conversations-list',
-      'side-navigation-v2'
+      'side-navigation-content',
+      'side-navigation-v2',
+      'mat-sidenav'
     ];
     for (const sel of fallbackSels) {
-      const fb = queryOneDeep(sel, document);
-      if (fb) addIfScrollable(fb, false);
+      queryAllDeep(sel, document).forEach((fb) => consider(fb, 2));
     }
 
-    return out;
+    // 4. Tüm belgede sol şeritte (x < 420, 120 <= w <= 560) gerçekten taşan StyleX/React kapsayıcılarını tara
+    if (!candidates.some((c) => c.provenScrollable)) {
+      const allNodes = queryAllDeep('div, section, ul, aside, nav, infinite-scroller', document);
+      for (let i = 0; i < allNodes.length; i++) {
+        const n = allNodes[i];
+        if ((n.scrollHeight || 0) > (n.clientHeight || 0) + 8) {
+          consider(n, 3);
+        }
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    // Gerçekten scrollTop hareketi kanıtlanmış kapsayıcı varsa sahte kapsayıcıları öne alma
+    const provenOnly = candidates.filter((c) => c.provenScrollable);
+    const ordered = provenOnly.length > 0 ? provenOnly : candidates;
+    return ordered.map((c) => c.el);
   }
 
   function findSidebarScrollContainer() {
@@ -1216,59 +1580,230 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     return list.length > 0 ? list[0] : null;
   }
 
+  function getMaxSidebarScrollHeight(scrollers) {
+    let maxH = 0;
+    for (const sc of scrollers) {
+      if (sc && sc.scrollHeight > maxH) maxH = sc.scrollHeight;
+    }
+    return maxH;
+  }
+
   function clickSidebarShowMore() {
-    const navRoot =
-      queryOneDeep('conversations-list', document) ||
-      queryOneDeep('side-navigation-v2', document) ||
-      queryOneDeep('bard-sidenav', document) ||
-      queryOneDeep('nav', document);
-    if (!navRoot) return false;
-    const btns = queryAllDeep('button, [role="button"]', navRoot);
+    const convs = collectSidebarConversationCandidates();
+    let lastConvBottom = null;
+    if (convs.length > 0) {
+      const lr = convs[convs.length - 1].getBoundingClientRect
+        ? convs[convs.length - 1].getBoundingClientRect()
+        : null;
+      if (lr && lr.height > 0) lastConvBottom = lr.bottom;
+    }
+
+    const btns = queryAllDeep('button, [role="button"]', document).filter(
+      (btn) =>
+        !isInsideChatTurnOrComposer(btn) &&
+        !btn.disabled &&
+        btn.getAttribute('aria-disabled') !== 'true' &&
+        !closestAcrossShadow(btn, 'footer, [data-test-id*="account" i], [data-test-id*="profile" i]')
+    );
     for (const btn of btns) {
-      if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
-      if (closestAcrossShadow(btn, 'footer, [data-test-id*="account" i], [data-test-id*="profile" i]')) continue;
+      const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : null;
+      if (!r || r.width < 20 || r.width > 420 || r.height < 12 || r.left > 420 || r.right <= 24) continue;
+
+      const testId = btn.getAttribute('data-test-id') || '';
       const lines = extractCleanTextLines(btn);
       const joined = lines.join(' ').trim().toLocaleLowerCase('tr-TR');
-      if (
-        /^(daha fazla|daha fazlasını göster|show more|more|load more|показать больше|ещё|еще)$/i.test(joined) ||
-        btn.getAttribute('data-test-id') === 'load-more-button' ||
-        btn.getAttribute('data-test-id') === 'show-more-button'
-      ) {
-        btn.click();
+      const isExplicitLoadMore =
+        testId === 'load-more-button' ||
+        testId === 'show-more-button' ||
+        /^(daha fazla sohbet|daha fazlasını yükle|show more chats|load more|load more conversations)$/i.test(joined);
+      // Üst menüdeki "more_horiz Daha fazla" (Not defterleri üstü) menü düğmesine ASLA yanlışlıkla basma!
+      const isGenericBottomMore =
+        /^(daha fazla|daha fazla göster|daha fazlasını göster|tümünü göster|show more|more|показать больше|показать ещё|ещё|еще)$/i.test(joined) &&
+        !hasIconKeyword(btn, /more_horiz/i) &&
+        lastConvBottom !== null &&
+        r.top >= lastConvBottom - 24;
+
+      if (isExplicitLoadMore || isGenericBottomMore) {
+        try {
+          btn.scrollIntoView({ block: 'center', behavior: 'instant' });
+          btn.click();
+        } catch (_) {}
         return true;
       }
     }
     return false;
   }
 
-  function scrollSidebarDownStep(scroller) {
+  function scrollLastItemAndSentinelIntoView() {
+    const links = collectSidebarConversationCandidates();
+    if (links.length === 0) return;
+    const last = links[links.length - 1];
+    try {
+      last.scrollIntoView({ block: 'end', behavior: 'instant' });
+      const row = findSingleConversationRow(last) || last;
+      const nextSib = row && row.nextElementSibling;
+      if (nextSib && !isInsideChatTurnOrComposer(nextSib) && isElementInLeftSidebarBand(nextSib)) {
+        nextSib.scrollIntoView({ block: 'end', behavior: 'instant' });
+      }
+    } catch (_) {}
+  }
+
+  function dispatchRealScrollEvents(el) {
+    if (!el) return;
+    try {
+      el.dispatchEvent(new Event('scroll', { bubbles: true }));
+      el.dispatchEvent(new Event('scroll', { bubbles: false }));
+      el.dispatchEvent(new Event('scrollend', { bubbles: false }));
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: 640, deltaMode: 0, bubbles: true, cancelable: true }));
+    } catch (_) {}
+  }
+
+  function scrollSidebarDownStep(jumpToBottom) {
     const scrollers = findSidebarScrollContainers();
-    if (scroller && !scrollers.includes(scroller)) scrollers.unshift(scroller);
     let moved = false;
 
     for (const sc of scrollers) {
       if (!sc) continue;
       const prevTop = sc.scrollTop;
-      const step = Math.max(sc.clientHeight * 0.9, 460);
-      sc.scrollTop = Math.min(sc.scrollHeight, prevTop + step);
-      try {
-        sc.dispatchEvent(new Event('scroll', { bubbles: true }));
-        sc.dispatchEvent(new WheelEvent('wheel', { deltaY: 420, bubbles: true, cancelable: true }));
-      } catch (_) {}
-      if (sc.scrollTop !== prevTop || sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 4) {
+      const step = Math.max(Math.round((sc.clientHeight || 500) * 0.65), 280);
+      if (jumpToBottom) {
+        sc.scrollTop = sc.scrollHeight;
+      } else if (typeof sc.scrollBy === 'function') {
+        try {
+          sc.scrollBy({ top: step, left: 0, behavior: 'instant' });
+        } catch (_) {
+          sc.scrollTop = Math.min(sc.scrollHeight, prevTop + step);
+        }
+      } else {
+        sc.scrollTop = Math.min(sc.scrollHeight, prevTop + step);
+      }
+      dispatchRealScrollEvents(sc);
+      if (Math.abs(sc.scrollTop - prevTop) >= 1) {
         moved = true;
       }
     }
 
-    // En alttaki son sohbet öğesini görünür alana kaydırarak IntersectionObserver tetikle
-    const listRoot = findConversationListContainer();
-    const links = queryAllDeep('a[href*="/app/"], [data-test-id="conversation"]', listRoot);
-    if (links.length > 0) {
-      try {
-        links[links.length - 1].scrollIntoView({ block: 'end', behavior: 'instant' });
-      } catch (_) {}
+    scrollLastItemAndSentinelIntoView();
+    return { moved, scrollers };
+  }
+
+  function isSidebarAtBottom(scrollers) {
+    if (!scrollers || scrollers.length === 0) return false;
+    const checkCount = Math.min(scrollers.length, 3);
+    for (let i = 0; i < checkCount; i++) {
+      const sc = scrollers[i];
+      if (!sc || (sc.scrollHeight || 0) <= (sc.clientHeight || 0) + 8) continue;
+      if ((sc.scrollTop + sc.clientHeight) < (sc.scrollHeight - 18)) {
+        return false;
+      }
     }
-    return moved;
+    return true;
+  }
+
+  function getNetworkActivityCountSince(perfBefore, netBefore) {
+    let perfCount = 0;
+    try {
+      if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+        const entries = performance.getEntriesByType('resource');
+        for (let i = perfBefore; i < entries.length; i++) {
+          const e = entries[i];
+          if (e && (e.initiatorType === 'fetch' || e.initiatorType === 'xmlhttprequest')) {
+            perfCount++;
+          }
+        }
+      }
+    } catch (_) {}
+    const hookCount = Math.max(0, bridgeNetActivityCount - netBefore);
+    return Math.max(perfCount, hookCount);
+  }
+
+  function hasSidebarLoadingSpinner() {
+    const spinners = queryAllDeep(
+      'mat-progress-spinner, [role="progressbar"], .loading-spinner, [data-test-id*="loading" i]',
+      document
+    );
+    for (const sp of spinners) {
+      if (isInsideChatTurnOrComposer(sp)) continue;
+      if (!isElementInLeftSidebarBand(sp)) continue;
+      if (isElementUsable(sp, false)) return true;
+    }
+    return false;
+  }
+
+  /// Dış sol çekmeceyi kaldığı konumdan kademeli olarak gerçek en dibe indirir;
+  /// sanal (virtualized) listelerde ara öğeler atlanmaz ve sentinel görünür alana girer.
+  async function driveSidebarToTrueBottom() {
+    let anyMoved = false;
+    for (let step = 0; step < 10; step++) {
+      const scrollers = findSidebarScrollContainers();
+      if (scrollers.length === 0) break;
+      const beforeTop = scrollers[0].scrollTop;
+      const beforeH = scrollers[0].scrollHeight;
+      const res = scrollSidebarDownStep(step >= 7);
+      if (res.moved) anyMoved = true;
+      mergeVisibleIntoDiscovered(false);
+      await sleep(95);
+      const after = findSidebarScrollContainers();
+      const atBottom = isSidebarAtBottom(after);
+      const moved = after.length > 0 && (Math.abs(after[0].scrollTop - beforeTop) > 2 || after[0].scrollHeight > beforeH + 8);
+      if (moved) anyMoved = true;
+      if (atBottom && !moved) break;
+    }
+    mergeVisibleIntoDiscovered(false);
+    return anyMoved;
+  }
+
+  /// En dipte beklerken Chromium IntersectionObserver ve scroll dinleyicilerini yeniden
+  /// ateşlemek için çekmeceyi 140px yukarı çekip kademeli tekrar en dibe vurur.
+  async function nudgeSidebarBottom() {
+    let showMoreFound = false;
+    const scrollers = findSidebarScrollContainers();
+    for (const sc of scrollers) {
+      if (!sc || sc.scrollHeight <= sc.clientHeight + 8) continue;
+      sc.scrollTop = Math.max(0, sc.scrollHeight - sc.clientHeight - 140);
+      dispatchRealScrollEvents(sc);
+    }
+    await sleep(100);
+    if (clickSidebarShowMore()) showMoreFound = true;
+    const midRes = scrollSidebarDownStep(false);
+    await sleep(75);
+    const endRes = scrollSidebarDownStep(true);
+    return { moved: midRes.moved || endRes.moved, showMoreFound };
+  }
+
+  /// Hiçbir sohbet başlığı, sohbet ID'si veya kişisel veri içermeyen saf teknik sayfalama teşhis özeti.
+  function buildSidebarPaginationDiagnostic(sidebarOpen, anyMoved, showMoreFound, netCount) {
+    try {
+      const scrollers = findSidebarScrollContainers();
+      const sc = scrollers.length > 0 ? scrollers[0] : null;
+      const tag = sc ? (sc.tagName || 'NONE') : 'NONE';
+      const top = sc ? Math.round(sc.scrollTop || 0) : 0;
+      const sh = sc ? Math.round(sc.scrollHeight || 0) : 0;
+      const ch = sc ? Math.round(sc.clientHeight || 0) : 0;
+      const proven = sc ? verifyElementActuallyScrolls(sc) : false;
+      const visState = (typeof document !== 'undefined' && document.visibilityState) ? document.visibilityState : 'unknown';
+      const networkFired = netCount > 0;
+      const rawAppLinks = queryAllDeep('a[href*="/app/"]', document).length;
+      const safeRoute = (location.pathname || '/').replace(/\/app\/[a-zA-Z0-9_-]{4,}/g, '/app/:id');
+      const scSummary = scrollers.slice(0, 3).map((el) => {
+        const t = el.tagName || 'EL';
+        const p = verifyElementActuallyScrolls(el) ? 1 : 0;
+        return `${t}(p=${p},${Math.round(el.scrollTop || 0)}/${Math.round(el.scrollHeight || 0)}/${Math.round(el.clientHeight || 0)})`;
+      }).join(';');
+      return `sidebar_open=${sidebarOpen} found_count=${discoveredConversations.size} raw_a_app=${rawAppLinks} route=${safeRoute} scroll_el_tag=${tag} proven=${proven} scroll=${top}/${sh}/${ch} moved=${anyMoved} show_more_found=${showMoreFound} visibilityState=${visState} network_fired=${networkFired}(${netCount}) vp=${window.innerWidth}x${window.innerHeight} scrollers=[${scSummary}]`;
+    } catch (_) {
+      return `sidebar_open=${sidebarOpen} found_count=${discoveredConversations.size} diag_err=1`;
+    }
+  }
+
+  function emitDiscoveredConversations(hasMore) {
+    const items = getOrderedDiscoveredConversations();
+    if (items.length === 0) return;
+    const hash = (hasMore ? '1|' : '0|') + JSON.stringify(items);
+    if (hash !== lastConvHash) {
+      lastConvHash = hash;
+      post({ type: 'conversations', items, has_more: hasMore });
+    }
   }
 
   let sidebarPagingBusy = false;
@@ -1277,21 +1812,20 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
 
   function syncConversations() {
     try {
-      const items = collectConversationItems();
-      if (items.length === 0) {
+      const scroller = findSidebarScrollContainer();
+      const nearTop = !scroller || scroller.scrollTop <= 16;
+      mergeVisibleIntoDiscovered(nearTop);
+
+      if (discoveredConversations.size === 0) {
         ensureSideNavHydrated();
         return;
       }
 
-      const hash = JSON.stringify(items);
-      if (hash !== lastConvHash) {
-        lastConvHash = hash;
-        post({ type: 'conversations', items, has_more: sidebarHasMoreKnown });
-      }
+      emitDiscoveredConversations(sidebarHasMoreKnown);
 
-      // İlk yüklemede en az 20 sohbet dolana kadar arka planda programatik kaydırarak hidrate et
-      if (!initialHistoryHydrated && items.length < 20 && !sidebarPagingBusy) {
-        hydrateInitialConversations(20);
+      // İlk yüklemede en az 50 sohbet dolana kadar ana sol çekmeceyi adım adım aşağı kaydırarak hidrate et
+      if (!initialHistoryHydrated && discoveredConversations.size < INITIAL_HISTORY_TARGET && !sidebarPagingBusy) {
+        hydrateInitialConversations(INITIAL_HISTORY_TARGET);
       }
     } catch (_) {}
   }
@@ -1300,38 +1834,66 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     if (sidebarPagingBusy) return;
     sidebarPagingBusy = true;
     try {
-      ensureSideNavHydrated();
-      await new Promise(r => setTimeout(r, 250));
-      let items = collectConversationItems();
+      await ensureSidebarOpenForScroll();
+      await sleep(220);
+
+      // İlk açılışta en üstten başla ki 5 sabitlenmiş + hemen altındaki sohbetler birebir 0..N sırasıyla yakalansın
+      const topScrollers = findSidebarScrollContainers();
+      for (const sc of topScrollers) {
+        if (sc) sc.scrollTop = 0;
+      }
+      await sleep(100);
+      mergeVisibleIntoDiscovered(true);
+      emitDiscoveredConversations(true);
+
       let stagnantRounds = 0;
+      let trulyExhausted = false;
+      for (let round = 0; round < 28 && discoveredConversations.size < minTarget && stagnantRounds < 4; round++) {
+        const prevSize = discoveredConversations.size;
+        const scrollersBefore = findSidebarScrollContainers();
+        const prevMaxH = getMaxSidebarScrollHeight(scrollersBefore);
 
-      for (let round = 0; round < 7 && items.length < minTarget && stagnantRounds < 2; round++) {
-        const prevCount = items.length;
-        clickSidebarShowMore();
-        const scroller = findSidebarScrollContainer();
-        scrollSidebarDownStep(scroller);
-
-        const grew = await waitUntil(() => collectConversationItems().length > prevCount, 1200, 140);
-        items = collectConversationItems();
-        if (grew && items.length > prevCount) {
-          stagnantRounds = 0;
+        if (stagnantRounds >= 1) {
+          await nudgeSidebarBottom();
         } else {
+          clickSidebarShowMore();
+          scrollSidebarDownStep(false);
+        }
+
+        const progressed = await waitUntil(() => {
+          mergeVisibleIntoDiscovered(false);
+          if (discoveredConversations.size > prevSize) return true;
+          const curMaxH = getMaxSidebarScrollHeight(findSidebarScrollContainers());
+          return curMaxH > prevMaxH + 20;
+        }, 1250, 140);
+
+        mergeVisibleIntoDiscovered(false);
+        const curScrollers = findSidebarScrollContainers();
+        const grew =
+          progressed &&
+          (discoveredConversations.size > prevSize || getMaxSidebarScrollHeight(curScrollers) > prevMaxH + 20);
+        if (grew) {
+          stagnantRounds = 0;
+          emitDiscoveredConversations(true);
+        } else if (isSidebarAtBottom(curScrollers) && !hasSidebarLoadingSpinner()) {
           stagnantRounds++;
+        } else {
+          await sleep(220);
         }
       }
 
-      initialHistoryHydrated = true;
-      sidebarHasMoreKnown = stagnantRounds < 2 || items.length >= minTarget;
-
-      // Görsel düzeni temiz tutmak için kenar çubuğunu üste al
-      const scroller = findSidebarScrollContainer();
-      if (scroller && items.length <= minTarget + 10) {
-        scroller.scrollTop = 0;
+      if (discoveredConversations.size < minTarget && stagnantRounds >= 4) {
+        trulyExhausted = isSidebarAtBottom(findSidebarScrollContainers()) && !hasSidebarLoadingSpinner();
       }
 
-      if (items.length > 0) {
-        lastConvHash = JSON.stringify(items);
-        post({ type: 'conversations', items, has_more: sidebarHasMoreKnown });
+      initialHistoryHydrated = true;
+      // 50 hedefine ulaşıldıysa kaldığımız alt konumda bırak ki kullanıcı aşağı kaydırınca
+      // scrollTop=0'a dönmeden anında 50 -> 75 -> 100+ devam edebilsin!
+      sidebarHasMoreKnown = discoveredConversations.size >= minTarget || !trulyExhausted;
+
+      if (discoveredConversations.size > 0) {
+        lastConvHash = '';
+        emitDiscoveredConversations(sidebarHasMoreKnown);
       }
     } catch (_) {
     } finally {
@@ -1340,64 +1902,129 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
   }
 
   async function loadMoreConversations(requestId) {
+    // İlk hidrasyon devam ediyorsa boş yanıt dönüp has_more'u kapatmak yerine kilidin bitmesini bekle
     if (sidebarPagingBusy) {
-      const cur = collectConversationItems();
-      post({
-        type: 'conversations_page',
-        request_id: requestId,
-        items: cur,
-        added_count: 0,
-        has_more: sidebarHasMoreKnown
-      });
-      return;
+      await waitUntil(() => !sidebarPagingBusy, 5000, 100);
+      if (sidebarPagingBusy) {
+        post({
+          type: 'conversations_page',
+          request_id: requestId,
+          items: getOrderedDiscoveredConversations(),
+          added_count: 0,
+          has_more: true,
+          diagnostic: 'sidebar_paging_busy_timeout'
+        });
+        return;
+      }
     }
+
     sidebarPagingBusy = true;
     try {
-      ensureSideNavHydrated();
-      const beforeItems = collectConversationItems();
-      const beforeCount = beforeItems.length;
-      let items = beforeItems;
+      // 1. Önce sol çekmecenin gerçekten açık olduğunu doğrula (DPI daralması yüzünden kapalıysa aç!)
+      const sidebarOpen = await ensureSidebarOpenForScroll();
+      const perfBefore = (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function')
+        ? performance.getEntriesByType('resource').length
+        : 0;
+      const netBefore = bridgeNetActivityCount;
+      const beforeCount = discoveredConversations.size;
       let addedTotal = 0;
+      let stagnantAtBottom = 0;
+      let anyMoved = false;
+      let showMoreFound = false;
 
-      for (let attempt = 0; attempt < 4; attempt++) {
-        const stepBefore = items.length;
-        clickSidebarShowMore();
-        const scroller = findSidebarScrollContainer();
-        scrollSidebarDownStep(scroller);
-        if (scroller) {
-          scroller.scrollTop = scroller.scrollHeight;
-          try { scroller.dispatchEvent(new Event('scroll', { bubbles: true })); } catch (_) {}
+      if (clickSidebarShowMore()) showMoreFound = true;
+      // 2. Kaldığımız yerden kademeli olarak gerçek en dibe in (asla scrollTop=0'a sıfırlama!)
+      if (await driveSidebarToTrueBottom()) anyMoved = true;
+      addedTotal = discoveredConversations.size - beforeCount;
+
+      // 3. Gerçek en dipte en az 4 ardışık bekleme/dürtme denemesi (~4+ sn) yapmadan has_more=false dönme
+      for (let attempt = 0; attempt < 14 && addedTotal < 24 && stagnantAtBottom < 4; attempt++) {
+        const stepBefore = discoveredConversations.size;
+        const prevMaxH = getMaxSidebarScrollHeight(findSidebarScrollContainers());
+        const netBeforeStep = getNetworkActivityCountSince(perfBefore, netBefore);
+
+        if (stagnantAtBottom >= 1) {
+          const nudge = await nudgeSidebarBottom();
+          if (nudge.moved) anyMoved = true;
+          if (nudge.showMoreFound) showMoreFound = true;
+        } else {
+          if (clickSidebarShowMore()) showMoreFound = true;
+          const stepRes = scrollSidebarDownStep(false);
+          if (stepRes.moved) anyMoved = true;
         }
 
-        const grew = await waitUntil(() => collectConversationItems().length > stepBefore, 1300, 150);
-        items = collectConversationItems();
-        if (grew && items.length > stepBefore) {
-          addedTotal = items.length - beforeCount;
-          if (addedTotal >= 10) break;
-        } else if (attempt >= 1) {
-          break;
+        const progressed = await waitUntil(() => {
+          mergeVisibleIntoDiscovered(false);
+          if (discoveredConversations.size > stepBefore) return true;
+          const curMaxH = getMaxSidebarScrollHeight(findSidebarScrollContainers());
+          return curMaxH > prevMaxH + 20;
+        }, 1050, 140);
+
+        mergeVisibleIntoDiscovered(false);
+        const curScrollers = findSidebarScrollContainers();
+        const nowAdded = discoveredConversations.size - beforeCount;
+        const heightGrew = getMaxSidebarScrollHeight(curScrollers) > prevMaxH + 20;
+        const stepNetDelta = getNetworkActivityCountSince(perfBefore, netBefore) - netBeforeStep;
+
+        if (progressed && (discoveredConversations.size > stepBefore || heightGrew)) {
+          addedTotal = nowAdded;
+          stagnantAtBottom = 0;
+        } else if (stepNetDelta > 0) {
+          // Ağ isteği yeni ateşlendi -> yanıtın DOM'a düşmesi için ek süre ver
+          await waitUntil(() => {
+            mergeVisibleIntoDiscovered(false);
+            return discoveredConversations.size > stepBefore;
+          }, 900, 120);
+          addedTotal = discoveredConversations.size - beforeCount;
+          if (addedTotal > nowAdded) {
+            stagnantAtBottom = 0;
+          } else if (isSidebarAtBottom(curScrollers) && !hasSidebarLoadingSpinner()) {
+            stagnantAtBottom++;
+          }
+        } else if (isSidebarAtBottom(curScrollers) && !hasSidebarLoadingSpinner()) {
+          stagnantAtBottom++;
+        } else {
+          if (await driveSidebarToTrueBottom()) anyMoved = true;
+          addedTotal = discoveredConversations.size - beforeCount;
+          if (addedTotal > nowAdded) {
+            stagnantAtBottom = 0;
+          } else {
+            await sleep(240);
+          }
         }
       }
 
-      const hasMore = addedTotal > 0;
+      const items = getOrderedDiscoveredConversations();
+      const totalNetCount = getNetworkActivityCountSince(perfBefore, netBefore);
+      const confirmedExhausted =
+        addedTotal === 0 &&
+        stagnantAtBottom >= 4 &&
+        isSidebarAtBottom(findSidebarScrollContainers()) &&
+        !hasSidebarLoadingSpinner();
+      const hasMore = !confirmedExhausted;
       sidebarHasMoreKnown = hasMore;
       if (items.length > 0) {
-        lastConvHash = JSON.stringify(items);
+        lastConvHash = (hasMore ? '1|' : '0|') + JSON.stringify(items);
       }
+      const diagnostic = addedTotal === 0
+        ? buildSidebarPaginationDiagnostic(sidebarOpen, anyMoved, showMoreFound, totalNetCount)
+        : null;
       post({
         type: 'conversations_page',
         request_id: requestId,
         items,
-        added_count: Math.max(0, items.length - beforeCount),
-        has_more: hasMore
+        added_count: Math.max(0, addedTotal),
+        has_more: hasMore,
+        diagnostic
       });
     } catch (_) {
       post({
         type: 'conversations_page',
         request_id: requestId,
-        items: collectConversationItems(),
+        items: getOrderedDiscoveredConversations(),
         added_count: 0,
-        has_more: false
+        has_more: true,
+        diagnostic: buildSidebarPaginationDiagnostic(isSidebarCurrentlyOpen(), false, false, 0)
       });
     } finally {
       sidebarPagingBusy = false;
@@ -1405,7 +2032,7 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
   }
 
   // -------------------------------------------------------------------------
-  // 4. Geçmiş Sohbet Mesajlarını Yükleme (Race-Condition + Boş DOM Korumalı)
+  // 4. Geçmiş Sohbet Mesajlarını Yükleme (request_id + Takılma Korumalı Motor)
   // -------------------------------------------------------------------------
   let loadWatchTimer = null;
   let loadMutationObserver = null;
@@ -1420,20 +2047,44 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
 
   function extractAllTurnsFromCurrentDom() {
     const turns = [];
-    const nodes = Array.from(document.querySelectorAll(
-      'user-query, model-response, [data-test-id="user-query"], [data-test-id="model-response"]'
-    ));
+    let nodes = queryAllDeep(
+      'user-query, model-response, [data-test-id="user-query"], [data-test-id="model-response"], [data-message-author-role="user"], [data-message-author-role="model"]',
+      document
+    );
+    if (nodes.length === 0) {
+      nodes = queryAllDeep(
+        'user-query-content, response-container, [data-test-id="conversation-turn"]',
+        document
+      );
+    }
 
     const filtered = nodes.filter(n => !nodes.some(other => other !== n && other.contains(n)));
 
     for (const node of filtered) {
-      const tag = node.tagName.toLowerCase();
-      const isUser = tag === 'user-query' || node.getAttribute('data-test-id') === 'user-query';
-      const md = isUser
-        ? htmlNodeToMarkdown(
-            node.querySelector('.query-text, [data-test-id="query-text"], p') || node
-          ).replace(/\n{3,}/g, '\n\n').trim()
-        : extractResponseMarkdown(node);
+      const tag = (node.tagName || '').toLowerCase();
+      const tid = (node.getAttribute && node.getAttribute('data-test-id')) || '';
+      const authorRole = (node.getAttribute && node.getAttribute('data-message-author-role')) || '';
+      const isUser =
+        tag === 'user-query' ||
+        tag === 'user-query-content' ||
+        tid === 'user-query' ||
+        authorRole === 'user';
+
+      let md = '';
+      if (isUser) {
+        const textHost =
+          (node.querySelector && node.querySelector('.query-text, [data-test-id="query-text"], .user-query-bubble-with-background, p')) ||
+          node;
+        md = htmlNodeToMarkdown(textHost).replace(/\n{3,}/g, '\n\n').trim();
+        if (!md) {
+          md = extractCleanTextLines(textHost).join('\n').trim() || extractFlexibleTextLines(node).join('\n').trim();
+        }
+      } else {
+        md = extractResponseMarkdown(node);
+        if (!md) {
+          md = extractCleanTextLines(node).join('\n').trim();
+        }
+      }
 
       const images = extractImagesFromElement(node);
       if (md.length > 0 || images.length > 0) {
@@ -1451,13 +2102,19 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
   }
 
   function observeLoadedConversation(requestId, remoteId, prevFingerprint, requireChange) {
+    // Aynı requestId için gözlemci zaten çalışıyorsa sıfırlama (SourceChanged yarışını önle)
+    if (activeLoadRequestId === requestId && loadWatchTimer !== null) {
+      return;
+    }
     stopLoadWatchers();
     activeLoadRequestId = requestId;
 
     let ticks = 0;
+    let onTargetTicks = 0;
     let lastFp = '';
     let stableTicks = 0;
     let directNavTried = false;
+    let reloadTried = false;
 
     const finishSuccess = (turns) => {
       // KURAL: Mevcut bir uzak sohbet için ASLA 0 mesajlı erken ConversationLoaded gönderme!
@@ -1487,9 +2144,9 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
         // 450 ms (3 tick) içinde URL hedefe dönmediyse vakit kaybetmeden doğrudan adrese git
         if (!directNavTried && ticks >= 3) {
           directNavTried = true;
-          location.href = 'https://gemini.google.com/app/' + encodeURIComponent(remoteId);
+          location.assign('https://gemini.google.com/app/' + encodeURIComponent(remoteId));
         }
-        if (ticks >= 40) {
+        if (ticks >= 36) {
           stopLoadWatchers();
           post({
             type: 'conversation_load_failed',
@@ -1501,24 +2158,35 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
         return;
       }
 
+      if (isTick) onTargetTicks++;
+
       const turns = extractAllTurnsFromCurrentDom();
       const fp = turnsFingerprint(turns);
 
       // Yalnızca gerçek user-query / model-response düğümleri oluşup stabilize olunca bildir
-      if (turns.length > 0 && (!requireChange || fp !== prevFingerprint || ticks >= 8)) {
+      if (turns.length > 0 && (!requireChange || fp !== prevFingerprint || onTargetTicks >= 7)) {
         if (fp === lastFp) {
           if (isTick) stableTicks++;
         } else {
           lastFp = fp;
           stableTicks = 0;
         }
-        if (stableTicks >= 2 || ticks >= 24) {
+        if (stableTicks >= 2 || onTargetTicks >= 18) {
           finishSuccess(turns);
           return;
         }
       }
 
-      if (ticks >= 42) {
+      // Hedef URL'de 2.7 saniye boyunca hâlâ hiç mesaj oluşmadıysa bir kez temiz yenileme yap;
+      // Rust tarafındaki active_load_target NavigationCompleted ile aynı request_id'yi devralır.
+      if (turns.length === 0 && !reloadTried && onTargetTicks >= 18) {
+        reloadTried = true;
+        stopLoadWatchers();
+        location.reload();
+        return;
+      }
+
+      if (ticks >= 38) {
         if (!finishSuccess(turns)) {
           stopLoadWatchers();
           post({
@@ -1540,6 +2208,7 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
 
   function selectConversation(requestId, remoteId, forceNavigate) {
     stopLoadWatchers();
+    clearUnauthConfirmTimer();
     activeLoadRequestId = requestId;
 
     const alreadyOnTarget = currentRemoteIdFromUrl() === remoteId;
@@ -1556,12 +2225,20 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
         });
         return;
       }
+      // Aynı URL'deyiz ama DOM henüz boş: SPA hidrasyonunu gözle (gerekirse 2.7 sn'de otomatik reload)
+      observeLoadedConversation(requestId, remoteId, '', false);
+      return;
     }
 
-    const prevFp = alreadyOnTarget ? '' : turnsFingerprint(extractAllTurnsFromCurrentDom());
+    if (alreadyOnTarget && forceNavigate) {
+      // Aynı URL'de zorla yenileme istendiyse location.href no-op kalmasın, gerçek reload tetikle
+      location.reload();
+      return;
+    }
+
+    const prevFp = turnsFingerprint(extractAllTurnsFromCurrentDom());
     const link = !forceNavigate
-      ? Array.from(document.querySelectorAll('a[href*="/app/"], [data-test-id="conversation"]'))
-          .find(el => extractConversationIdFromElement(el) === remoteId)
+      ? collectSidebarConversationCandidates().find(el => extractConversationIdFromElement(el) === remoteId)
       : null;
 
     if (link) {
@@ -1569,14 +2246,14 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
       // İlk tıklama garantisi: 450 ms içinde SPA URL'yi değiştirmezse doğrudan hedef URL'ye git
       loadFallbackNavTimer = setTimeout(() => {
         if (requestId === activeLoadRequestId && currentRemoteIdFromUrl() !== remoteId) {
-          location.href = 'https://gemini.google.com/app/' + encodeURIComponent(remoteId);
+          location.assign('https://gemini.google.com/app/' + encodeURIComponent(remoteId));
         }
       }, 450);
     } else {
-      location.href = 'https://gemini.google.com/app/' + encodeURIComponent(remoteId);
+      location.assign('https://gemini.google.com/app/' + encodeURIComponent(remoteId));
     }
 
-    observeLoadedConversation(requestId, remoteId, prevFp, !alreadyOnTarget);
+    observeLoadedConversation(requestId, remoteId, prevFp, true);
   }
 
   // -------------------------------------------------------------------------
@@ -2840,12 +3517,18 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     let firstContentMs = 0;
     let lastBoundRemoteId = null;
     let lastBoundTitle = null;
+    let lastSampleMs = 0;
+    let lastMetaCheckMs = 0;
+    let lastImages = [];
     const startMs = Date.now();
 
-    const maybeEmitBinding = () => {
+    const maybeEmitBinding = (forceCheck) => {
+      const now = Date.now();
       const rid = currentRemoteIdFromUrl();
       if (!rid) return { remoteId: null, remoteTitle: null };
-      const title = findSidebarTitleForRemoteId(rid);
+      const title = (forceCheck || (now - lastMetaCheckMs) >= 240 || rid !== lastBoundRemoteId)
+        ? findSidebarTitleForRemoteId(rid)
+        : lastBoundTitle;
       if (rid !== lastBoundRemoteId || (title && title !== lastBoundTitle)) {
         lastBoundRemoteId = rid;
         if (title) lastBoundTitle = title;
@@ -2865,7 +3548,9 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
         return;
       }
 
-      const binding = maybeEmitBinding();
+      const now = Date.now();
+      lastSampleMs = now;
+      const binding = maybeEmitBinding(false);
       const target = findNewResponseContainer(baselineSet, baselineUrl, baselineLastMd);
       if (target) {
         activeStreamTarget = target;
@@ -2874,11 +3559,16 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
 
       if (target) {
         const md = extractResponseMarkdown(target);
-        const images = extractImagesFromElement(target);
+        // Görsel taramasını 220 ms aralıkla yaparak 50Hz metin akışında CPU'yu hafif tut
+        if ((now - lastMetaCheckMs) >= 220) {
+          lastMetaCheckMs = now;
+          lastImages = extractImagesFromElement(target);
+        }
+        const images = lastImages;
         if (md.length > 0 || images.length > 0) {
           if (!sawContent) {
             sawContent = true;
-            firstContentMs = Date.now();
+            firstContentMs = now;
           }
           if (md !== lastSnapshot) {
             lastSnapshot = md;
@@ -2897,12 +3587,12 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
         }
       }
 
-      const quickDone = sawContent && !generating && (Date.now() - firstContentMs >= 550) && unchangedTicks >= 2;
-      const steadyDone = sawContent && !generating && unchangedTicks >= 3;
+      const quickDone = sawContent && !generating && (now - firstContentMs >= 420) && unchangedTicks >= 3;
+      const steadyDone = sawContent && !generating && unchangedTicks >= 5;
       if (quickDone || steadyDone) {
         const finalMd = activeStreamTarget ? (extractResponseMarkdown(activeStreamTarget) || lastSnapshot) : lastSnapshot;
         const images = activeStreamTarget ? extractImagesFromElement(activeStreamTarget) : [];
-        const finalBind = maybeEmitBinding();
+        const finalBind = maybeEmitBinding(true);
         stopWatchingStream();
         post({
           type: 'stream_complete',
@@ -2928,7 +3618,7 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
         return;
       }
 
-      if (Date.now() - startMs > 180000) {
+      if (now - startMs > 180000) {
         stopWatchingStream();
         post({
           type: 'stream_error',
@@ -2938,12 +3628,25 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
       }
     };
 
+    // Leading + trailing 20 ms throttle: yeni token gelir gelmez 0 ms gecikmeyle UI'a akar,
+    // yoğun parçalarda sürekli zamanlayıcı sıfırlayıp akışı geciktirmez!
     activeObserver = new MutationObserver(() => {
-      if (settleTimer) clearTimeout(settleTimer);
-      settleTimer = setTimeout(sample, 35);
+      const elapsed = Date.now() - lastSampleMs;
+      if (elapsed >= 20) {
+        if (settleTimer) {
+          clearTimeout(settleTimer);
+          settleTimer = null;
+        }
+        sample();
+      } else if (!settleTimer) {
+        settleTimer = setTimeout(() => {
+          settleTimer = null;
+          sample();
+        }, 20 - elapsed);
+      }
     });
     activeObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
-    pollTimer = setInterval(sample, 140);
+    pollTimer = setInterval(sample, 65);
   }
 
   async function waitUntil(pred, timeoutMs, stepMs) {
@@ -3120,33 +3823,128 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     }
   }
 
+  const AUTH_LOSS_CONFIRM_MS = 2800;
   let lastAuthSent = null;
+  let everSignedInInPage = false;
+  let unauthFirstSeenMs = 0;
+  let unauthConfirmTimer = null;
+
+  function isHardSignInPage() {
+    if (location.hostname.includes('accounts.google.')) return true;
+    const signInCta = document.querySelector(
+      'a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/v3/signin"]'
+    );
+    if (signInCta && isElementUsable(signInCta, false)) {
+      const txt = (signInCta.innerText || signInCta.getAttribute('aria-label') || '').trim();
+      if (/^(sign in|oturum aç|giriş yap)/i.test(txt)) return true;
+    }
+    return false;
+  }
+
+  function clearUnauthConfirmTimer() {
+    unauthFirstSeenMs = 0;
+    if (unauthConfirmTimer) {
+      clearTimeout(unauthConfirmTimer);
+      unauthConfirmTimer = null;
+    }
+  }
+
+  function reportAuthState(authed, hardRedirect) {
+    if (authed) {
+      everSignedInInPage = true;
+      clearUnauthConfirmTimer();
+      if (lastAuthSent !== true) {
+        lastAuthSent = true;
+        post({ type: 'auth_state', authenticated: true, hard_redirect: false, confirmed_unauth: false });
+      }
+      return;
+    }
+
+    // Gerçek accounts.google.* yönlendirmesinde beklemeden hemen bildir
+    if (hardRedirect || location.hostname.includes('accounts.google.')) {
+      clearUnauthConfirmTimer();
+      if (lastAuthSent !== false) {
+        lastAuthSent = false;
+        post({ type: 'auth_state', authenticated: false, hard_redirect: true, confirmed_unauth: true });
+      }
+      return;
+    }
+
+    // Sohbet geçişi, SPA hidrasyonu veya aktif yanıt akışı sırasında DOM geçici olarak boşalabilir;
+    // oturum düşmesi sayma ve bekleyen sayacı sıfırla.
+    if (loadWatchTimer !== null || activeStreamTurnId !== 0) {
+      clearUnauthConfirmTimer();
+      return;
+    }
+
+    const now = Date.now();
+    if (unauthFirstSeenMs === 0) {
+      unauthFirstSeenMs = now;
+    }
+    const elapsed = now - unauthFirstSeenMs;
+    if (elapsed >= AUTH_LOSS_CONFIRM_MS) {
+      clearUnauthConfirmTimer();
+      if (lastAuthSent !== false) {
+        lastAuthSent = false;
+        post({
+          type: 'auth_state',
+          authenticated: false,
+          hard_redirect: isHardSignInPage(),
+          confirmed_unauth: true
+        });
+      }
+      return;
+    }
+
+    if (!unauthConfirmTimer) {
+      const delay = Math.min(500, Math.max(200, AUTH_LOSS_CONFIRM_MS - elapsed + 30));
+      unauthConfirmTimer = setTimeout(() => {
+        unauthConfirmTimer = null;
+        reportAuthState(isUserSignedIn(), location.hostname.includes('accounts.google.'));
+      }, delay);
+    }
+  }
+
   function syncAll(allowModelProbe) {
     const authed = isUserSignedIn();
-    if (authed !== lastAuthSent) {
-      lastAuthSent = authed;
-      post({ type: 'auth_state', authenticated: authed });
-    }
+    reportAuthState(authed, location.hostname.includes('accounts.google.'));
     if (authed) {
-      syncUserProfile();
+      syncUserProfile(!!allowModelProbe);
       syncConversations();
       syncLiveModels(!!allowModelProbe || !modelsHydrated);
     }
   }
 
-  // SPA hidrasyonunu yakalamak için kademeli eşitleme + DOM gözlemcisi
+  // SPA hidrasyonunu yakalamak için kademeli eşitleme + CPU dostu (throttled/debounced) DOM gözlemcisi
   let bgDebounce = null;
+  let lastBgSyncMs = 0;
   const startBackgroundHydrationWatcher = () => {
-    [700, 1800, 3800, 7200].forEach((ms) => {
-      setTimeout(() => syncAll(!modelsHydrated), ms);
+    [700, 2000, 4500].forEach((ms) => {
+      setTimeout(() => {
+        if (modelOpBusy || sidebarPagingBusy || activeStreamTurnId !== 0) return;
+        syncAll(!modelsHydrated);
+      }, ms);
     });
     if (document.body) {
       const obs = new MutationObserver(() => {
+        // Aktif akış, sohbet yükleme veya sayfalama sırasında arka plan taramasını uyandırıp CPU harcama
+        if (modelOpBusy || sidebarPagingBusy || activeStreamTurnId !== 0 || loadWatchTimer !== null) {
+          return;
+        }
+        const fullyHydrated = modelsHydrated && discoveredConversations.size > 0 && !!lastProfileHash;
+        const minCooldown = fullyHydrated ? 4000 : 1200;
+        const debounceDelay = fullyHydrated ? 1800 : 900;
+        const elapsed = Date.now() - lastBgSyncMs;
+        const waitMs = Math.max(debounceDelay, minCooldown - elapsed);
         if (bgDebounce) clearTimeout(bgDebounce);
         bgDebounce = setTimeout(() => {
-          if (modelOpBusy || sidebarPagingBusy) return;
+          bgDebounce = null;
+          if (modelOpBusy || sidebarPagingBusy || activeStreamTurnId !== 0 || loadWatchTimer !== null) {
+            return;
+          }
+          lastBgSyncMs = Date.now();
           syncAll(!modelsHydrated);
-        }, 1000);
+        }, waitMs);
       });
       obs.observe(document.body, { childList: true, subtree: true });
     }
@@ -3160,6 +3958,8 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     refreshModels: refreshModelsNow,
     syncAll: () => {
       initialHistoryHydrated = false;
+      sidebarHasMoreKnown = true;
+      lastConvHash = '';
       syncAll(true);
     },
     selectConversation,
@@ -3170,6 +3970,7 @@ const GEMINI_BRIDGE_JS: &str = r#"(function() {
     newChat: () => {
       activeLoadRequestId = 0;
       stopLoadWatchers();
+      clearUnauthConfirmTimer();
       clickNewChatButton();
     }
   };
@@ -3331,6 +4132,83 @@ pub fn safe_host_and_path(raw_uri: &str) -> String {
     }
 }
 
+/// Oturumsuz durumun geçici SPA hidrasyon boşluğu olmadığını doğrulamak için gereken kesintisiz süre.
+pub const AUTH_LOSS_CONFIRM_DURATION: std::time::Duration =
+    std::time::Duration::from_millis(2800);
+
+/// Oturum zaten doğrulanmışken sohbet değiştirme veya SPA yönlendirmesi sırasında oluşan
+/// anlık DOM boşluklarının sahte `AuthRequired` uyarısı üretmesini engeller.
+#[derive(Debug, Default)]
+pub struct AuthLossGuard {
+    authenticated_once: bool,
+    last_navigation_at: Option<std::time::Instant>,
+    unauth_since: Option<std::time::Instant>,
+}
+
+impl AuthLossGuard {
+    pub fn on_authenticated(&mut self) {
+        self.authenticated_once = true;
+        self.unauth_since = None;
+    }
+
+    pub fn on_explicit_sign_out(&mut self) {
+        self.authenticated_once = false;
+        self.last_navigation_at = None;
+        self.unauth_since = None;
+    }
+
+    pub fn on_hard_auth_redirect(&mut self) {
+        self.authenticated_once = false;
+        self.last_navigation_at = None;
+        self.unauth_since = None;
+    }
+
+    pub fn on_navigation_or_load_activity(&mut self, now: std::time::Instant) {
+        self.last_navigation_at = Some(now);
+        self.unauth_since = None;
+    }
+
+    /// `true` dönerse `AuthRequired` durumu kesin olarak doğrulanmıştır (gerçek `accounts.google.*`
+    /// yönlendirmesi veya yüklenme dışı kesintisiz >= 2.8 sn oturumsuzluk).
+    pub fn should_emit_auth_required(
+        &mut self,
+        now: std::time::Instant,
+        is_accounts_redirect: bool,
+        is_loading_conversation: bool,
+        confirmed_by_bridge_timer: bool,
+    ) -> bool {
+        if is_accounts_redirect {
+            self.on_hard_auth_redirect();
+            return true;
+        }
+        if is_loading_conversation {
+            self.unauth_since = None;
+            return false;
+        }
+        if self.authenticated_once {
+            if let Some(nav_at) = self.last_navigation_at {
+                if now.duration_since(nav_at) < AUTH_LOSS_CONFIRM_DURATION {
+                    self.unauth_since = None;
+                    return false;
+                }
+            }
+        }
+        if confirmed_by_bridge_timer {
+            self.authenticated_once = false;
+            self.unauth_since = None;
+            return true;
+        }
+        let started = *self.unauth_since.get_or_insert(now);
+        if now.duration_since(started) >= AUTH_LOSS_CONFIRM_DURATION {
+            self.authenticated_once = false;
+            self.unauth_since = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::*;
@@ -3374,13 +4252,14 @@ mod win_impl {
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
     };
 
-    /// Gizli WebView2 penceresini `SetIsVisible(false)` ile uyutup Chromium portal/rAF
-    /// motorunu dondurmak yerine ekran dışında (`-32000, -32000`, `TOOLWINDOW | NOACTIVATE`)
-    /// canlı tutarak Base UI açılır menülerinin ve zamanlayıcıların sorunsuz çalışmasını sağlar.
-    const HIDDEN_HOST_X: i32 = -32000;
-    const HIDDEN_HOST_Y: i32 = -32000;
-    const HIDDEN_HOST_W: i32 = 1366;
-    const HIDDEN_HOST_H: i32 = 940;
+    /// Gizli WebView2 penceresini `SetIsVisible(false)` ile uyutup Chromium IntersectionObserver
+    /// ve portal motorunu dondurmak yerine ekran dışında (`-24000, -24000`, `TOOLWINDOW | NOACTIVATE`,
+    /// Windows'un `-32000` simge-durumu koordinatından da kaçınarak) `SetIsVisible(true)` ile
+    /// canlı tutar. 1920×1160 fiziksel boyut sayesinde %125–%150 Windows DPI'da bile sol çekmece açıktır.
+    const HIDDEN_HOST_X: i32 = -24000;
+    const HIDDEN_HOST_Y: i32 = -24000;
+    const HIDDEN_HOST_W: i32 = 1920;
+    const HIDDEN_HOST_H: i32 = 1160;
 
     struct StaContext {
         hwnd: HWND,
@@ -3401,6 +4280,8 @@ mod win_impl {
         active_stream_turn_id: Option<u64>,
         /// Gizli WebView2 `/app` dışındayken model yenileme istendiyse gezinti sonrası otomatik tetiklenir.
         pending_model_refresh_after_nav: bool,
+        /// Sohbet geçişlerinde anlık sahte `AuthRequired` uyarılarını bastıran doğrulama koruyucusu.
+        auth_guard: AuthLossGuard,
     }
 
     impl StaContext {
@@ -3458,8 +4339,8 @@ mod win_impl {
                 let mut rc = RECT {
                     left: 0,
                     top: 0,
-                    right: 1366,
-                    bottom: 920,
+                    right: 1920,
+                    bottom: 1140,
                 };
                 unsafe {
                     if self.auth_visible
@@ -3642,6 +4523,8 @@ mod win_impl {
                 } => {
                     self.active_load_target = None;
                     self.active_stream_turn_id = Some(turn_id);
+                    self.auth_guard
+                        .on_navigation_or_load_activity(std::time::Instant::now());
                     #[derive(Serialize)]
                     struct JsPromptPayload<'a> {
                         turn_id: u64,
@@ -3673,6 +4556,8 @@ mod win_impl {
                     self.active_load_target = None;
                     self.active_stream_turn_id = None;
                     self.latest_load_request_id = self.latest_load_request_id.wrapping_add(1);
+                    self.auth_guard
+                        .on_navigation_or_load_activity(std::time::Instant::now());
                     self.execute_js("window.__geminiDesktop && window.__geminiDesktop.newChat();");
                 }
                 BridgeCommand::SelectConversation {
@@ -3682,6 +4567,8 @@ mod win_impl {
                 } => {
                     self.latest_load_request_id = request_id;
                     self.active_load_target = Some((request_id, remote_id.clone()));
+                    self.auth_guard
+                        .on_navigation_or_load_activity(std::time::Instant::now());
                     if let Ok(json_id) = serde_json::to_string(&remote_id) {
                         self.execute_js(&format!(
                             "window.__geminiDesktop && window.__geminiDesktop.selectConversation({request_id}, {json_id}, {force_navigate});"
@@ -3689,6 +4576,13 @@ mod win_impl {
                     }
                 }
                 BridgeCommand::LoadMoreConversations { request_id } => {
+                    // Sayfalama sırasında Chromium IntersectionObserver'ının kesinlikle canlı kalması
+                    // için görünürlük bayrağını (ekran dışı TOOLWINDOW üzerinde) pekiştir
+                    if let Some(ctrl) = &self.controller {
+                        unsafe {
+                            let _ = ctrl.SetIsVisible(true);
+                        }
+                    }
                     self.execute_js(&format!(
                         "window.__geminiDesktop && window.__geminiDesktop.loadMoreConversations({request_id});"
                     ));
@@ -3697,7 +4591,8 @@ mod win_impl {
                     let cur_uri = self.current_source_uri();
                     if is_auth_or_consent_uri(&cur_uri) {
                         self.pending_model_refresh_after_nav = false;
-                        self.emit(BridgeEvent::StatusChanged(BridgeStatus::AuthRequired));
+                        self.auth_guard.on_hard_auth_redirect();
+                        self.emit(BridgeEvent::AuthRedirectRequired);
                         self.emit(BridgeEvent::ModelsSyncFailed {
                             reason: format!(
                                 "stage=auth_required url={}",
@@ -3773,6 +4668,7 @@ mod win_impl {
                 }
                 BridgeCommand::SignOut => {
                     self.cookie_vault.clear();
+                    self.auth_guard.on_explicit_sign_out();
                     if let Some(wv) = &self.webview {
                         if let Ok(wv2) = wv.cast::<ICoreWebView2_2>() {
                             if let Ok(cookie_mgr) = unsafe { wv2.CookieManager() } {
@@ -3995,6 +4891,7 @@ mod win_impl {
             active_load_target: None,
             active_stream_turn_id: None,
             pending_model_refresh_after_nav: false,
+            auth_guard: AuthLossGuard::default(),
         }));
 
         let state_raw_ptr = Rc::as_ptr(&state) as isize;
@@ -4326,7 +5223,9 @@ mod win_impl {
 
         if is_auth_or_consent_uri(&uri) {
             let mut ctx = state.borrow_mut();
-            ctx.emit(BridgeEvent::StatusChanged(BridgeStatus::AuthRequired));
+            ctx.active_load_target = None;
+            ctx.auth_guard.on_hard_auth_redirect();
+            ctx.emit(BridgeEvent::AuthRedirectRequired);
             if is_completed && ctx.pending_model_refresh_after_nav {
                 ctx.pending_model_refresh_after_nav = false;
                 ctx.emit(BridgeEvent::ModelsSyncFailed {
@@ -4336,6 +5235,8 @@ mod win_impl {
             }
         } else if lower.starts_with("https://gemini.google.com") {
             let mut ctx = state.borrow_mut();
+            ctx.auth_guard
+                .on_navigation_or_load_activity(std::time::Instant::now());
             ctx.resize_controller_to_client();
             ctx.sync_cookies();
             ctx.execute_js("window.__geminiDesktop && window.__geminiDesktop.syncAll();");
@@ -4366,22 +5267,27 @@ mod win_impl {
                     });
                 }
 
-                // Tam sayfa gezintisiyle açılan bir sohbet hedefi varsa gözlemciyi yeniden bağla
-                if let Some((req_id, ref target_rid)) = ctx.active_load_target {
-                    if target_rid == &remote_id {
-                        if let Ok(json_id) = serde_json::to_string(&remote_id) {
-                            ctx.execute_js(&format!(
-                                "window.__geminiDesktop && window.__geminiDesktop.observeLoadedConversation({req_id}, {json_id});"
-                            ));
+                // Yalnızca tam sayfa gezintisi/yenilemesi tamamlandığında (`is_completed`) gözlemciyi
+                // yeniden bağla; SPA `SourceChanged` sırasında çalışan gözlemciyi sıfırlama!
+                if is_completed {
+                    if let Some((req_id, ref target_rid)) = ctx.active_load_target {
+                        if target_rid == &remote_id {
+                            if let Ok(json_id) = serde_json::to_string(&remote_id) {
+                                ctx.execute_js(&format!(
+                                    "window.__geminiDesktop && window.__geminiDesktop.observeLoadedConversation({req_id}, {json_id});"
+                                ));
+                            }
                         }
                     }
                 }
-            } else if let Some((req_id, ref target_rid)) = ctx.active_load_target {
-                // İlk açılışta WebView2 /app'e yeni indiyse bekleyen ilk sohbet tıklamasını hemen başlat
-                if let Ok(json_id) = serde_json::to_string(target_rid) {
-                    ctx.execute_js(&format!(
-                        "window.__geminiDesktop && window.__geminiDesktop.selectConversation({req_id}, {json_id}, false);"
-                    ));
+            } else if is_completed {
+                if let Some((req_id, ref target_rid)) = ctx.active_load_target {
+                    // İlk açılışta WebView2 /app'e yeni indiyse bekleyen ilk sohbet tıklamasını hemen başlat
+                    if let Ok(json_id) = serde_json::to_string(target_rid) {
+                        ctx.execute_js(&format!(
+                            "window.__geminiDesktop && window.__geminiDesktop.selectConversation({req_id}, {json_id}, false);"
+                        ));
+                    }
                 }
             }
         }
@@ -4472,7 +5378,16 @@ mod win_impl {
                 items,
                 added_count,
                 has_more,
+                diagnostic,
             } => {
+                if added_count == 0 {
+                    if let Some(diag) = diagnostic {
+                        let safe_diag = scrub(&diag);
+                        tracing::warn!("Sol menü sayfalama 0 yeni sohbet döndü: {safe_diag}");
+                        #[cfg(debug_assertions)]
+                        eprintln!("[gemini-desktop] Sidebar sayfalama teşhis: {safe_diag}");
+                    }
+                }
                 let mapped = items
                     .into_iter()
                     .map(|c| RemoteConversationItem {
@@ -4510,6 +5425,7 @@ mod win_impl {
                 {
                     ctx.active_load_target = None;
                 }
+                ctx.auth_guard.on_authenticated();
                 let mapped_turns = turns
                     .into_iter()
                     .map(|t| RemoteConversationTurn {
@@ -4722,16 +5638,35 @@ mod win_impl {
                     reason: scrub(&reason),
                 });
             }
-            IncomingWebMessage::AuthState { authenticated } => {
+            IncomingWebMessage::AuthState {
+                authenticated,
+                hard_redirect,
+                confirmed_unauth,
+            } => {
                 let mut ctx = state.borrow_mut();
                 if authenticated {
+                    ctx.auth_guard.on_authenticated();
                     ctx.emit(BridgeEvent::StatusChanged(BridgeStatus::Authenticated));
                     if ctx.auth_visible {
                         ctx.set_window_visible(false);
                     }
                     ctx.sync_cookies();
                 } else {
-                    ctx.emit(BridgeEvent::StatusChanged(BridgeStatus::AuthRequired));
+                    let cur_uri = ctx.current_source_uri();
+                    let is_accounts_redirect = is_auth_or_consent_uri(&cur_uri);
+                    let is_loading = ctx.active_load_target.is_some();
+                    if ctx.auth_guard.should_emit_auth_required(
+                        std::time::Instant::now(),
+                        is_accounts_redirect,
+                        is_loading,
+                        confirmed_unauth,
+                    ) {
+                        if is_accounts_redirect || hard_redirect {
+                            ctx.emit(BridgeEvent::AuthRedirectRequired);
+                        } else {
+                            ctx.emit(BridgeEvent::StatusChanged(BridgeStatus::AuthRequired));
+                        }
+                    }
                 }
             }
         }
@@ -4858,6 +5793,30 @@ mod tests {
         assert!(GEMINI_BRIDGE_JS.contains("iframes="));
         assert!(GEMINI_BRIDGE_JS.contains("collectComposerDiagnosticSummary"));
         assert!(GEMINI_BRIDGE_JS.contains("findSidebarScrollContainers"));
+        assert!(GEMINI_BRIDGE_JS.contains("INITIAL_HISTORY_TARGET = 50"));
+        assert!(GEMINI_BRIDGE_JS.contains("driveSidebarToTrueBottom"));
+        assert!(GEMINI_BRIDGE_JS.contains("verifyElementActuallyScrolls"));
+        assert!(GEMINI_BRIDGE_JS.contains("ensureSidebarOpenForScroll"));
+        assert!(GEMINI_BRIDGE_JS.contains("buildSidebarPaginationDiagnostic"));
+        assert!(GEMINI_BRIDGE_JS.contains("dispatchRealScrollEvents"));
+        assert!(GEMINI_BRIDGE_JS.contains("new Event('scroll', { bubbles: true })"));
+        assert!(GEMINI_BRIDGE_JS.contains("performance.getEntriesByType"));
+        assert!(GEMINI_BRIDGE_JS.contains("visibilityState="));
+        assert!(GEMINI_BRIDGE_JS.contains("network_fired="));
+        assert!(GEMINI_BRIDGE_JS.contains("raw_a_app="));
+        assert!(GEMINI_BRIDGE_JS.contains("isInsideChatTurnOrComposer"));
+        assert!(GEMINI_BRIDGE_JS.contains("isElementInLeftSidebarBand"));
+        assert!(GEMINI_BRIDGE_JS.contains("ensureAllChatsSectionExpanded"));
+        assert!(GEMINI_BRIDGE_JS.contains("wrapsMainChatContent"));
+        assert!(
+            !GEMINI_BRIDGE_JS.contains("function isInsideMainChatArea("),
+            "bard-sidenav-content/chat-window/main lr26 sol menüsünü sarabildiği için isInsideMainChatArea kaldırılmış olmalı"
+        );
+        assert!(GEMINI_BRIDGE_JS.contains("nudgeSidebarBottom"));
+        assert!(GEMINI_BRIDGE_JS.contains("hasSidebarLoadingSpinner"));
+        assert!(GEMINI_BRIDGE_JS.contains("discoveredConversations"));
+        assert!(GEMINI_BRIDGE_JS.contains("findSingleConversationRow"));
+        assert!(GEMINI_BRIDGE_JS.contains("parseConversationIdFromHref"));
         assert!(GEMINI_BRIDGE_JS.contains("openModelMenuSafely"));
         assert!(GEMINI_BRIDGE_JS.contains("clickSingleElement"));
         assert!(
@@ -4909,5 +5868,65 @@ mod tests {
         );
         assert_eq!(safe_host_and_path("about:blank"), "about:blank");
         assert_eq!(safe_host_and_path(""), "none");
+    }
+
+    #[test]
+    fn auth_loss_guard_suppresses_transient_chat_switch_blips_and_allows_real_redirects() {
+        let mut guard = AuthLossGuard::default();
+        let t0 = std::time::Instant::now();
+
+        // 1. Oturum açıldıktan sonra sohbet değiştirilirken anlık DOM boşluğu asla AuthRequired üretmemeli
+        guard.on_authenticated();
+        guard.on_navigation_or_load_activity(t0);
+        assert!(
+            !guard.should_emit_auth_required(t0 + std::time::Duration::from_millis(300), false, true, false),
+            "Aktif sohbet yüklenirken anlık oturumsuzluk bastırılmalı"
+        );
+        assert!(
+            !guard.should_emit_auth_required(t0 + std::time::Duration::from_millis(900), false, false, true),
+            "Sohbet geçişinden 2.8 sn geçmeden yumuşak oturumsuzluk uyarısı verilmemeli"
+        );
+
+        // 2. Gerçek accounts.google.com yönlendirmesi anında onaylanmalı
+        assert!(
+            guard.should_emit_auth_required(t0 + std::time::Duration::from_millis(950), true, true, false),
+            "Gerçek accounts.google.com yönlendirmesi beklemeden AuthRequired vermeli"
+        );
+
+        // 3. Yeniden oturum açılıp 2.8 sn boyunca kesintisiz oturumsuz kalınırsa (yüklenme yokken) onaylanmalı
+        guard.on_authenticated();
+        guard.on_navigation_or_load_activity(t0);
+        assert!(!guard.should_emit_auth_required(t0 + std::time::Duration::from_secs(3), false, false, false));
+        assert!(!guard.should_emit_auth_required(t0 + std::time::Duration::from_secs(5), false, false, false));
+        assert!(
+            guard.should_emit_auth_required(
+                t0 + std::time::Duration::from_secs(6),
+                false,
+                false,
+                false
+            ),
+            "Yüklenme yokken >= 2.8 sn kesintisiz oturumsuz kalınması doğrulanmalı"
+        );
+
+        // 4. Geçici boşluk sonrası oturum geri gelirse sayaç sıfırlanmalı
+        guard.on_authenticated();
+        let t_check = t0 + std::time::Duration::from_secs(10);
+        assert!(!guard.should_emit_auth_required(t_check, false, false, false));
+        guard.on_authenticated();
+        assert!(!guard.should_emit_auth_required(
+            t_check + std::time::Duration::from_secs(3),
+            false,
+            false,
+            false
+        ));
+
+        // 5. İlk temiz açılışta köprü 2.8 sn doğrulamasıyla AuthRequired bildirebilmeli
+        let mut clean_guard = AuthLossGuard::default();
+        assert!(clean_guard.should_emit_auth_required(t0, false, false, true));
+
+        // 6. JS köprüsünün 2.8 sn sürekli oturumsuz doğrulama mekanizması mevcut ve geçici diag dosyası kapalı
+        assert!(GEMINI_BRIDGE_JS.contains("AUTH_LOSS_CONFIRM_MS = 2800"));
+        assert!(GEMINI_BRIDGE_JS.contains("reportAuthState"));
+        assert!(GEMINI_BRIDGE_JS.contains("clearUnauthConfirmTimer"));
     }
 }
