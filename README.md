@@ -31,7 +31,7 @@ Most desktop AI wrappers ship a bloated Electron bundle that eats hundreds of me
 1. Go to the [**Releases**](https://github.com/MICA-IR/GeminiInRust/releases) page.
 2. Download `gemini-desktop-windows-x64.zip` (and optionally verify it with `SHA256SUMS.txt`).
 3. Extract the archive and run `gemini-desktop.exe`.
-
+[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scan_Report-394EFF?style=flat-square&logo=virustotal&logoColor=white)](https://www.virustotal.com/gui/file/dd25b9dd58c9c09dab1bfae202e0ec056f01bc69664b364bde2adae71815ee04)
 > **Requirement:** Windows 10/11 (64-bit) with [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (pre-installed on most modern Windows systems).
 
 ## 🛠️ Build from Source
