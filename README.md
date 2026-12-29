@@ -54,4 +54,55 @@ Instead of keeping a heavy browser session constantly chewing through RAM in the
 - **GPU-Accelerated `LumaVeil` Shaders (`src/ui/luma_veil.rs`):** Custom WGSL fragment shader rendering a vibrant 6-stop C² iridescent Gemini aurora across the composer halo, welcome glow, header ribbon, and thinking pill—with analytic anti-aliasing and zero-banding dithering.
 - **Strict 0 FPS `IdleSleep` + Auto-Suspend:** The moment animations settle and you stop interacting, the renderer halts completely (**0 FPS / ~0% GPU**) and the WebView2 bridge suspends after 45 seconds (**< 200 MB RAM**), waking instantaneously on input or incoming tokens.
 - **iMessage-Style Spring Physics (`BubbleSpringField`):** Damped harmonic oscillator physics on visible chat bubbles delivering tactile scroll inertia, smooth rebound, new-message overshoot ripples, and strict non-overlap guards.
-- **3-Stage Chat Choreography & Decelerating Auto-Scroll:** Smooth Welcome
+- **3-Stage Chat Choreography & Decelerating Auto-Scroll:** Smooth Welcome-to-Chat composer glides, staggered viewport message reveals, cross-fading titles, and quintic ease-out auto-scrolling that yields the instant you touch the mouse wheel.
+- **Sentence-by-Sentence Smooth Streaming (`StreamFadeBuffer`):** No harsh terminal/typewriter text popping—incoming Gemini responses fade in smoothly sentence by sentence with zero markdown layout jitter.
+- **Resilient Multi-Photo Engine (`media_loader.rs` + `attachment.rs`):** Multi-file picker, `Ctrl+V` clipboard paste, and drag-and-drop with an isolated per-photo state machine (`Queued -> Loading -> Ready | Failed`), automated native Rust HTTP fallback (`reqwest` + Windows SChannel TLS), exponential backoff auto-retry, LRU-bounded inactive texture budgets, deterministic grid layouts, and a native zoomable Lightbox.
+
+---
+
+## 🏗️ Architecture & Privacy 🛡️
+
+### Hybrid Native UI + On-Demand Headless WebView2
+- **Native GPU Frontend (`eframe` / `egui` + `wgpu`):** Renders Material Design 3 dark/light themes, crisp Windows typography, collapsible sidebar, lazy-parsed streaming markdown/syntax-highlighted code blocks, and native Lightbox at up to 144Hz+.
+- **Headless WebView2 Bridge (`src/backend/webview_bridge.rs`):** Runs on a dedicated Windows STA thread inside an isolated profile with lean Chromium flags and `LOW` memory targeting (`ICoreWebView2_19`). Stays hidden (`SW_HIDE`, `SetIsVisible(false)`) during normal use, wakes only on user interaction and automatically suspends (`TrySuspend`) after 45s idle, opens only when Google sign-in is required, syncs cookies in memory only, and terminates cleanly via a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) leaving **zero orphan `msedgewebview2.exe` processes**.
+
+### Isolated Local Storage
+All runtime data stays strictly contained under `%LOCALAPPDATA%\gemini-desktop\`:
+
+| Path | Purpose |
+| :--- | :--- |
+| `webview2\` | Isolated WebView2 user data folder |
+| `cache\media\` | Hashed media cache (URLs/query params are never used as filenames) |
+| `config\settings.json` | UI & `LumaVeil` preferences |
+| `history\conversations.json` | Local conversation index cache |
+| `logs\` | Optional scrubbed diagnostics (`GEMINI_DESKTOP_DEBUG=1`), sanitized via `src/utils/privacy.rs` |
+
+---
+
+## 📦 Installation
+
+1. Download the latest `GeminiInRust-v*.zip` from the [**Releases**](https://github.com/MICA-IR/GeminiInRust/releases/latest) page.
+2. Extract `gemini-desktop.exe` and `WebView2Loader.dll` into the same folder.
+3. Run `gemini-desktop.exe` and sign in to your Google account when prompted.
+
+> **Security & False-Positive Note:** Because this is a free, open-source, unsigned Rust binary, Windows SmartScreen or Microsoft Defender may occasionally flag it with a generic ML heuristic (`Wacatac.B!ml`). Every release includes a verified **SHA256 checksum** and a **VirusTotal report**—or you can inspect the code and compile it yourself below.
+
+---
+
+## 🛠️ Build from Source
+
+Requires the [Rust toolchain](https://rustup.rs/) on Windows 10/11 (with WebView2 Runtime, pre-installed on Windows 11).
+
+~~~powershell
+git clone https://github.com/MICA-IR/GeminiInRust.git
+cd GeminiInRust
+
+# Verify & test
+cargo check --all-targets
+cargo clippy --all-targets -- -D warnings
+cargo test
+
+# Build optimized release binary
+cargo build --release
+.\target\release\gemini-desktop.exe
+~~~
