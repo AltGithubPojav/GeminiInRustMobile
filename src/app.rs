@@ -13,7 +13,7 @@ use crate::backend::webview_bridge::{
 };
 use crate::state::attachment::{
     format_bytes, AttachmentId, AttachmentItem, AttachmentRegistry, AttachmentSource,
-    AttachmentState,
+    MAX_INACTIVE_READY_TEXTURES, MAX_INACTIVE_TEXTURE_BYTES,
 };
 use crate::state::chat_state::ChatState;
 use crate::ui::chat_view::{render_chat_view, render_lightbox, ChatViewAction, LightboxState};
@@ -430,6 +430,8 @@ impl GeminiDesktopApp {
                 TrayAction::GlobalHotkeyPressed => {
                     if is_main_window_visible_and_focused() && self.settings.global_hotkey_toggle_hide
                     {
+                        self.prune_and_restore_textures();
+                        self.chat.compact_inactive_conversations(2);
                         if self.settings.minimize_to_tray {
                             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                         } else {
@@ -474,6 +476,8 @@ impl GeminiDesktopApp {
             self.save_settings();
 
             if !self.allow_real_exit && self.settings.minimize_to_tray {
+                self.prune_and_restore_textures();
+                self.chat.compact_inactive_conversations(2);
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             }
@@ -595,10 +599,9 @@ impl GeminiDesktopApp {
         let Some(item) = self.attachments.get(att_id) else {
             return;
         };
-        let AttachmentState::Ready { raw_bytes, .. } = &item.state else {
+        let Some(bytes) = item.load_encoded_bytes(&self.dirs.media_cache) else {
             return;
         };
-        let bytes = raw_bytes.clone();
         let fallback_name = format!("gemini-gorsel-{}.png", att_id.0);
         let default_name = sanitize_filename(&item.display_name, &fallback_name);
         let tx = self.bg_tx.clone();
@@ -624,10 +627,9 @@ impl GeminiDesktopApp {
         let Some(item) = self.attachments.get(att_id) else {
             return;
         };
-        let AttachmentState::Ready { raw_bytes, .. } = &item.state else {
+        let Some(bytes) = item.load_encoded_bytes(&self.dirs.media_cache) else {
             return;
         };
-        let bytes = raw_bytes.clone();
         match image::load_from_memory(&bytes) {
             Ok(dyn_img) => {
                 let rgba = dyn_img.to_rgba8();
@@ -659,7 +661,8 @@ impl GeminiDesktopApp {
     }
 
     /// Etkin sohbetteki boşaltılmış görselleri geri yükler ve silinmiş/eski sohbetlerin
-    /// kullanılmayan GPU dokularını (LRU, en fazla 24 etkin olmayan doku) temizler.
+    /// kullanılmayan GPU dokularını (LRU: en fazla 4 doku ve 16 MiB tahmini VRAM bütçesi) temizler;
+    /// ayrıca disk yedeği bulunan gönderilmiş görsellerin yinelenen RAM baytlarını serbest bırakır.
     fn prune_and_restore_textures(&mut self) {
         let active_ids: Vec<AttachmentId> = self
             .chat
@@ -673,13 +676,15 @@ impl GeminiDesktopApp {
             self.media_loader.enqueue(id, source);
         }
 
+        let composer_ids: std::collections::HashSet<AttachmentId> =
+            self.chat.composer_attachments.iter().copied().collect();
         let mut protected = std::collections::HashSet::with_capacity(active_ids.len() + 8);
         for id in &active_ids {
             protected.insert(*id);
             self.attachments.touch(*id);
         }
-        for id in &self.chat.composer_attachments {
-            protected.insert(*id);
+        for &id in &composer_ids {
+            protected.insert(id);
         }
         if let Some(lb) = &self.lightbox {
             for id in &lb.attachments {
@@ -699,9 +704,14 @@ impl GeminiDesktopApp {
             }
         }
 
-        let _ = self
-            .attachments
-            .evict_unused_textures(&referenced, &protected, 24);
+        let _ = self.attachments.evict_unused_textures(
+            &referenced,
+            &protected,
+            &composer_ids,
+            MAX_INACTIVE_READY_TEXTURES,
+            MAX_INACTIVE_TEXTURE_BYTES,
+            &self.dirs.media_cache,
+        );
     }
 
     fn attach_incoming_images(&mut self, message_id: &str, images: Vec<(String, String)>) {
@@ -765,6 +775,7 @@ impl GeminiDesktopApp {
         self.auto_scroll.cancel();
         self.bubble_springs.clear();
         self.chat.create_new_conversation();
+        self.prune_and_restore_textures();
         self.welcome_glow.restart();
         self.choreography
             .begin_simple_fade_in(0.22, self.settings.reduce_motion);
@@ -873,17 +884,17 @@ impl GeminiDesktopApp {
         let mut upload_payloads = Vec::with_capacity(send_ids.len());
         for &id in &send_ids {
             if let Some(item) = self.attachments.get(id) {
-                if let AttachmentState::Ready {
-                    raw_bytes,
-                    mime_type,
-                    ..
-                } = &item.state
+                if let crate::state::attachment::AttachmentState::Ready { mime_type, .. } =
+                    &item.state
                 {
-                    upload_payloads.push(UploadAttachmentPayload {
-                        filename: sanitize_filename(&item.display_name, "fotograf.png"),
-                        mime_type: mime_type.clone(),
-                        base64_data: base64::engine::general_purpose::STANDARD.encode(raw_bytes),
-                    });
+                    if let Some(raw_bytes) = item.load_encoded_bytes(&self.dirs.media_cache) {
+                        upload_payloads.push(UploadAttachmentPayload {
+                            filename: sanitize_filename(&item.display_name, "fotograf.png"),
+                            mime_type: mime_type.clone(),
+                            base64_data: base64::engine::general_purpose::STANDARD
+                                .encode(&raw_bytes),
+                        });
+                    }
                 }
             }
         }
@@ -1080,6 +1091,7 @@ impl GeminiDesktopApp {
                         if !combined_imgs.is_empty() {
                             self.attach_incoming_images(&msg_id, combined_imgs);
                         }
+                        self.prune_and_restore_textures();
                         self.save_history();
                     }
                 }
@@ -3156,14 +3168,20 @@ impl eframe::App for GeminiDesktopApp {
         let ctx = ui.ctx().clone();
         let dt = self.frame_governor.begin_frame();
 
-        // Pencere HWND oluştuğu ilk karede görev çubuğu ve Alt+Tab için 4 renkli Gemini WM_SETICON ata
-        if !self.window_icon_guard.is_applied() {
-            let _ = self.window_icon_guard.apply_to_main_window(
+        // Pencere HWND oluştuğu ilk karede görev çubuğu ve Alt+Tab için 4 renkli Gemini WM_SETICON ata;
+        // uygulandıktan sonra tek-seferlik RGBA ikon tamponlarını bellekten serbest bırak.
+        if !self.window_icon_guard.is_applied()
+            && self.window_icon_guard.apply_to_main_window(
                 &self.icon_64_rgba,
                 64,
                 &self.icon_32_rgba,
                 32,
-            );
+            )
+        {
+            self.icon_64_rgba.clear();
+            self.icon_64_rgba.shrink_to_fit();
+            self.icon_32_rgba.clear();
+            self.icon_32_rgba.shrink_to_fit();
         }
 
         // Kullanıcı "Ekran görüntüsü ve kayıttan gizle" ayarını açık bıraktıysa açılışta HWND'ye uygula

@@ -21,7 +21,9 @@ use url::Url;
 
 const MAX_AUTO_ATTEMPTS: u8 = 3;
 const MAX_CONCURRENT_MEDIA_JOBS: usize = 6;
-const MAX_GPU_TEXTURE_DIM: u32 = 3072;
+/// Chat kartları ve tam ekran Lightbox için keskinliği korurken tek dokunun VRAM/RAM
+/// tavanını ~36 MB'tan ~16 MB'a düşürür (orijinal kayıpsız baytlar kaydetme/yükleme için korunur).
+pub const MAX_GPU_TEXTURE_DIM: u32 = 2048;
 const WEBVIEW_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 const NATIVE_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -439,11 +441,16 @@ async fn decode_and_emit<F>(
         progress: Some(0.85),
     });
 
-    let decode_bytes = raw_bytes.clone();
-    let decoded = tokio::task::spawn_blocking(move || decode_to_egui_image(&decode_bytes)).await;
+    // Orijinal baytları klonlamak yerine decode iş parçacığına taşıyıp geri al (decode anındaki
+    // tepe RAM kullanımını yarıya indirir).
+    let decoded = tokio::task::spawn_blocking(move || {
+        let res = decode_to_egui_image(&raw_bytes);
+        (res, raw_bytes)
+    })
+    .await;
 
     match decoded {
-        Ok(Ok((color_image, original_dims))) => {
+        Ok((Ok((color_image, original_dims)), raw_bytes)) => {
             emit(MediaEvent::Decoded {
                 id,
                 color_image,
@@ -453,7 +460,7 @@ async fn decode_and_emit<F>(
                 raw_bytes,
             });
         }
-        Ok(Err(err)) => {
+        Ok((Err(err), _)) => {
             emit(MediaEvent::Failed {
                 id,
                 reason: format!("Decode failed: {err}"),
@@ -527,7 +534,7 @@ pub fn encode_rgba_to_png(width: usize, height: usize, rgba: &[u8]) -> Result<Ve
     Ok(cursor.into_inner())
 }
 
-fn cache_file_for_url(cache_dir: &std::path::Path, url: &str) -> PathBuf {
+pub fn cache_file_for_url(cache_dir: &std::path::Path, url: &str) -> PathBuf {
     // Deterministic 64-bit FNV-1a hash so URLs/query tokens are never stored as filenames.
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in url.as_bytes() {

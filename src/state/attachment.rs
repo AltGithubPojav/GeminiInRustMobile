@@ -5,12 +5,18 @@
 //! so a single slow, CORS-blocked, or corrupted image can NEVER stall,
 //! block, or corrupt other photos in the composer or chat stream.
 
+use crate::backend::media_loader::{cache_file_for_url, MAX_GPU_TEXTURE_DIM};
 use crate::utils::i18n::{t, Lang, TextKey};
 use egui::TextureHandle;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+/// Etkin olmayan eski sohbetlerde GPU VRAM'de tutulacak maksimum doku sayısı.
+pub const MAX_INACTIVE_READY_TEXTURES: usize = 4;
+/// Etkin olmayan eski sohbet dokuları için toplam tahmini RGBA VRAM bütçesi (16 MiB).
+pub const MAX_INACTIVE_TEXTURE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Unique opaque identifier for a photo attachment across composer, chat, and lightbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -168,6 +174,57 @@ impl AttachmentItem {
         matches!(self.state, AttachmentState::Failed { .. })
     }
 
+    /// Kaydetme, panoya kopyalama veya Gemini'ye yükleme için kayıpsız orijinal kodlanmış baytları
+    /// döndürür. RAM'de gereksiz çift kopya tutmadan önce bellekteki `raw_bytes`/`source`'a,
+    /// ardından yerel dosya veya izole disk önbelleğine bakar.
+    pub fn load_encoded_bytes(&self, media_cache_dir: &Path) -> Option<Vec<u8>> {
+        if let AttachmentState::Ready { raw_bytes, .. } = &self.state {
+            if !raw_bytes.is_empty() {
+                return Some(raw_bytes.clone());
+            }
+        }
+        match &self.source {
+            AttachmentSource::ClipboardBytes { bytes, .. }
+            | AttachmentSource::DataUri { bytes, .. } => {
+                if !bytes.is_empty() {
+                    Some(bytes.clone())
+                } else {
+                    None
+                }
+            }
+            AttachmentSource::LocalFile { path } => {
+                std::fs::read(path).ok().filter(|b| !b.is_empty())
+            }
+            AttachmentSource::RemoteUrl { url } => {
+                let cached = cache_file_for_url(media_cache_dir, url);
+                std::fs::read(cached).ok().filter(|b| !b.is_empty())
+            }
+        }
+    }
+
+    /// Bu ekteki GPU dokusunun tahmini sıkıştırılmamış RGBA VRAM/RAM boyutu.
+    fn estimated_gpu_texture_bytes(&self) -> usize {
+        let dims = match &self.state {
+            AttachmentState::Ready { dimensions, .. }
+            | AttachmentState::Evicted { dimensions, .. } => Some(*dimensions),
+            _ => self.known_dimensions,
+        };
+        let Some([orig_w, orig_h]) = dims else {
+            return 512 * 512 * 4;
+        };
+        let max_dim = MAX_GPU_TEXTURE_DIM.max(1);
+        let (w, h) = if orig_w > max_dim || orig_h > max_dim {
+            let scale = (max_dim as f64) / (orig_w.max(orig_h) as f64);
+            (
+                ((orig_w as f64 * scale).round() as u32).max(1),
+                ((orig_h as f64 * scale).round() as u32).max(1),
+            )
+        } else {
+            (orig_w.max(1), orig_h.max(1))
+        };
+        (w as usize).saturating_mul(h as usize).saturating_mul(4)
+    }
+
     pub fn status_text(&self, lang: Lang) -> String {
         match &self.state {
             AttachmentState::Queued => t(lang, TextKey::AttachQueued).to_owned(),
@@ -284,6 +341,14 @@ impl AttachmentRegistry {
     ) {
         if let Some(item) = self.items.get_mut(&id) {
             let byte_len = raw_bytes.len();
+            // `ClipboardBytes` ve `DataUri` kaynakları ham baytları zaten `item.source` içinde
+            // taşıdığından `Ready::raw_bytes` içinde ikinci bir kopya tutarak RAM'i ikiye katlama.
+            let stored_raw = match &item.source {
+                AttachmentSource::ClipboardBytes { .. } | AttachmentSource::DataUri { .. } => {
+                    Vec::new()
+                }
+                _ => raw_bytes,
+            };
             item.known_dimensions = Some(dimensions);
             item.last_used_at = Instant::now();
             item.state = AttachmentState::Ready {
@@ -292,7 +357,7 @@ impl AttachmentRegistry {
                 byte_len,
                 origin,
                 mime_type,
-                raw_bytes,
+                raw_bytes: stored_raw,
             };
         }
     }
@@ -303,13 +368,18 @@ impl AttachmentRegistry {
         }
     }
 
-    /// Artık hiçbir sohbette kullanılmayan yetim görselleri siler ve etkin olmayan eski
-    /// sohbetlerdeki `max_inactive_ready` sınırını aşan GPU dokularını LRU sırasıyla boşaltır.
+    /// Artık hiçbir sohbette kullanılmayan yetim görselleri siler, etkin olmayan eski sohbetlerdeki
+    /// GPU dokularını hem adet (`max_inactive_ready`) hem toplam VRAM bütçesi
+    /// (`max_inactive_texture_bytes`) sınırına göre LRU sırasıyla boşaltır ve diskte yedeği
+    /// bulunan gönderilmiş/alınmış görsellerin gereksiz RAM `raw_bytes` kopyalarını serbest bırakır.
     pub fn evict_unused_textures(
         &mut self,
         referenced_ids: &HashSet<AttachmentId>,
         protected_ids: &HashSet<AttachmentId>,
+        composer_ids: &HashSet<AttachmentId>,
         max_inactive_ready: usize,
+        max_inactive_texture_bytes: usize,
+        media_cache_dir: &Path,
     ) -> usize {
         let mut freed = 0usize;
 
@@ -328,40 +398,70 @@ impl AttachmentRegistry {
             }
         }
 
-        // 2. Etkin olmayan sohbetlerdeki yeniden yüklenebilir Ready dokuları LRU ile sınırla
-        let mut inactive_ready: Vec<(AttachmentId, Instant)> = self
+        // 2. Diskte yerel dosya veya önbellek kopyası mevcut olan (ve composer yüklemesi beklemeyen)
+        //    `Ready` öğelerin tekrarlı RAM `raw_bytes` tamponlarını serbest bırak (Save/Copy diskten okur)
+        for (id, item) in &mut self.items {
+            if composer_ids.contains(id) {
+                continue;
+            }
+            let has_disk_backing = match &item.source {
+                AttachmentSource::LocalFile { path } => path.is_file(),
+                AttachmentSource::RemoteUrl { url } => {
+                    cache_file_for_url(media_cache_dir, url).is_file()
+                }
+                AttachmentSource::ClipboardBytes { .. } | AttachmentSource::DataUri { .. } => true,
+            };
+            if has_disk_backing {
+                if let AttachmentState::Ready { raw_bytes, .. } = &mut item.state {
+                    if !raw_bytes.is_empty() {
+                        raw_bytes.clear();
+                        raw_bytes.shrink_to_fit();
+                    }
+                }
+            }
+        }
+
+        // 3. Etkin olmayan sohbetlerdeki tüm yeniden yüklenebilir Ready dokuları (RemoteUrl,
+        //    LocalFile, DataUri, ClipboardBytes dahil) adet + VRAM bütçesine göre LRU ile boşalt
+        let mut inactive_ready: Vec<(AttachmentId, Instant, usize)> = self
             .items
             .iter()
-            .filter(|(id, item)| {
-                !protected_ids.contains(id)
-                    && item.is_ready()
-                    && matches!(
-                        item.source,
-                        AttachmentSource::RemoteUrl { .. } | AttachmentSource::LocalFile { .. }
-                    )
-            })
-            .map(|(id, item)| (*id, item.last_used_at))
+            .filter(|(id, item)| !protected_ids.contains(id) && item.is_ready())
+            .map(|(id, item)| (*id, item.last_used_at, item.estimated_gpu_texture_bytes()))
             .collect();
 
-        if inactive_ready.len() > max_inactive_ready {
-            inactive_ready.sort_by_key(|(_, ts)| *ts);
-            let evict_count = inactive_ready.len() - max_inactive_ready;
-            for (id, _) in inactive_ready.into_iter().take(evict_count) {
-                if let Some(item) = self.items.get_mut(&id) {
-                    if let AttachmentState::Ready {
-                        dimensions,
-                        mime_type,
-                        ..
-                    } = &item.state
-                    {
-                        let dims = *dimensions;
-                        let mime = mime_type.clone();
-                        item.state = AttachmentState::Evicted {
-                            dimensions: dims,
-                            mime_type: mime,
-                        };
-                        freed += 1;
-                    }
+        // En yeni kullanılanlar başta kalsın, en eskiler sondan boşaltılsın
+        inactive_ready.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+        let mut kept_count = 0usize;
+        let mut kept_bytes = 0usize;
+        let mut to_evict = Vec::new();
+        for (id, _, est_bytes) in inactive_ready {
+            if kept_count < max_inactive_ready
+                && kept_bytes.saturating_add(est_bytes) <= max_inactive_texture_bytes
+            {
+                kept_count += 1;
+                kept_bytes = kept_bytes.saturating_add(est_bytes);
+            } else {
+                to_evict.push(id);
+            }
+        }
+
+        for id in to_evict {
+            if let Some(item) = self.items.get_mut(&id) {
+                if let AttachmentState::Ready {
+                    dimensions,
+                    mime_type,
+                    ..
+                } = &item.state
+                {
+                    let dims = *dimensions;
+                    let mime = mime_type.clone();
+                    item.state = AttachmentState::Evicted {
+                        dimensions: dims,
+                        mime_type: mime,
+                    };
+                    freed += 1;
                 }
             }
         }
@@ -503,8 +603,17 @@ mod tests {
         let mut referenced = HashSet::new();
         referenced.insert(active_evicted);
         let protected = HashSet::new();
+        let composer = HashSet::new();
+        let tmp_cache = std::env::temp_dir();
 
-        let freed = reg.evict_unused_textures(&referenced, &protected, 24);
+        let freed = reg.evict_unused_textures(
+            &referenced,
+            &protected,
+            &composer,
+            MAX_INACTIVE_READY_TEXTURES,
+            MAX_INACTIVE_TEXTURE_BYTES,
+            &tmp_cache,
+        );
         assert_eq!(freed, 1, "Sahipsiz ek tamamen kaldırılmalı");
         assert!(reg.get(orphan).is_none());
         assert!(reg.get(active_evicted).is_some());
@@ -513,5 +622,28 @@ mod tests {
         assert_eq!(to_reload.len(), 1);
         assert_eq!(to_reload[0].0, active_evicted);
         assert!(reg.get(active_evicted).unwrap().is_loading());
+    }
+
+    #[test]
+    fn clipboard_and_data_uri_load_encoded_bytes_without_duplicate_raw_buffer() {
+        let mut reg = AttachmentRegistry::new();
+        let id = AttachmentId::next();
+        let sample = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        reg.insert(AttachmentItem::new(
+            id,
+            "pano.png",
+            AttachmentSource::ClipboardBytes {
+                bytes: sample.clone(),
+                mime: "image/png".into(),
+            },
+            Some([100, 100]),
+            None,
+        ));
+        let item = reg.get(id).unwrap();
+        assert_eq!(
+            item.load_encoded_bytes(&std::env::temp_dir()).as_deref(),
+            Some(sample.as_slice())
+        );
+        assert_eq!(item.estimated_gpu_texture_bytes(), 100 * 100 * 4);
     }
 }

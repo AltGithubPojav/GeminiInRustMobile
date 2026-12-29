@@ -83,6 +83,43 @@ impl StreamParser {
         parser
     }
 
+    /// Yalnızca ham Markdown metnini saklar; `MarkdownBlock` AST ağacını ve görsel kümesini
+    /// sohbet gerçekten ekranda açılana kadar (lazy) ayırmaz. Yüzlerce önbellekli geçmiş sohbette
+    /// soğuk açılış RAM kullanımını belirgin biçimde düşürür.
+    pub fn from_raw_lazy(raw: String) -> Self {
+        let mut normalized = normalize_newlines(&raw);
+        normalized.shrink_to_fit();
+        Self {
+            raw: normalized,
+            blocks: Vec::new(),
+            seen_image_urls: HashSet::new(),
+        }
+    }
+
+    /// Sohbet aktif hale geldiğinde henüz ayrıştırılmamış `blocks` ağacını isteğe bağlı olarak üretir.
+    pub fn ensure_parsed(&mut self) {
+        if self.blocks.is_empty() && !self.raw.trim().is_empty() {
+            self.blocks = parse_markdown_blocks(&self.raw);
+        }
+    }
+
+    /// Etkin olmayan eski sohbetlerde yinelenen `MarkdownBlock` string kopyalarını ve
+    /// `seen_image_urls` kümesini bellekten düşürür; ham Markdown metni kayıpsız korunur.
+    pub fn compact_inactive(&mut self) {
+        if !self.blocks.is_empty() {
+            self.blocks = Vec::new();
+        }
+        if !self.seen_image_urls.is_empty() {
+            self.seen_image_urls = HashSet::new();
+        }
+        self.raw.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    pub fn has_parsed_blocks(&self) -> bool {
+        !self.blocks.is_empty()
+    }
+
     pub fn raw_text(&self) -> &str {
         &self.raw
     }

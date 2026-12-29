@@ -273,6 +273,31 @@ impl Conversation {
             && self.load_error.is_none()
             && (self.loading_history || self.summary.remote_id.is_some())
     }
+
+    /// Sohbet ekranda görüntülenmeden hemen önce tembel (lazy) yüklenmiş mesajların
+    /// `MarkdownBlock` ağaçlarını hazırlar.
+    pub fn ensure_messages_parsed(&mut self) {
+        for msg in &mut self.messages {
+            msg.parser.ensure_parsed();
+            if !msg.status.is_active() && !msg.stream_fade.is_active() {
+                msg.stream_fade
+                    .mark_all_settled(blocks_rendered_char_len(msg.parser.blocks()));
+            }
+        }
+    }
+
+    /// Etkin olmayan eski bir sohbetin yinelenen `MarkdownBlock` ağaçlarını ve önbellekli
+    /// yüksekliklerini bellekten düşürür (ham mesaj metinleri DPAPI önbelleği için korunur).
+    pub fn compact_inactive(&mut self) {
+        for msg in &mut self.messages {
+            if msg.status.is_active() {
+                continue;
+            }
+            msg.parser.compact_inactive();
+            msg.stream_fade.mark_all_settled(0);
+            msg.cached_layout_height = None;
+        }
+    }
 }
 
 /// Hızlı sohbet değiştirme yarışlarını (race condition) önleyen aktif yükleme takipçisi.
@@ -457,8 +482,9 @@ impl ChatState {
             .find(|c| c.summary.id == id)?;
         conv.load_error = None;
         conv.summary.last_accessed_at = Some(Utc::now());
+        conv.ensure_messages_parsed();
 
-        if let Some(remote_id) = conv.summary.remote_id.clone() {
+        let result = if let Some(remote_id) = conv.summary.remote_id.clone() {
             if conv.messages.is_empty() {
                 conv.loading_history = true;
                 self.scroll_to_bottom_requested = false;
@@ -478,6 +504,45 @@ impl ChatState {
         } else {
             self.scroll_to_bottom_requested = !conv.messages.is_empty();
             None
+        };
+        self.compact_inactive_conversations(3);
+        result
+    }
+
+    /// Aktif sohbet, akış süren sohbet ve en son erişilen `keep_recent` adet sohbet dışındaki
+    /// eski sohbetlerin ayrıştırılmış `MarkdownBlock` ağaçlarını temizleyerek RAM büyümesini sınırlar.
+    pub fn compact_inactive_conversations(&mut self, keep_recent: usize) {
+        let active_id = self.active_conversation_id.as_str();
+        let streaming_id = self
+            .active_stream
+            .as_ref()
+            .map(|s| s.conversation_id.as_str());
+
+        let mut inactive_candidates: Vec<(usize, DateTime<Utc>)> = self
+            .conversations
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.summary.id != active_id
+                    && streaming_id != Some(c.summary.id.as_str())
+                    && !c.messages.is_empty()
+            })
+            .map(|(idx, c)| {
+                let ts = c
+                    .summary
+                    .last_accessed_at
+                    .or(c.summary.cached_at)
+                    .unwrap_or(c.summary.updated_at);
+                (idx, ts)
+            })
+            .collect();
+
+        if inactive_candidates.len() <= keep_recent {
+            return;
+        }
+        inactive_candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
+        for (idx, _) in inactive_candidates.into_iter().skip(keep_recent) {
+            self.conversations[idx].compact_inactive();
         }
     }
 
@@ -582,6 +647,7 @@ impl ChatState {
         self.active_conversation_id = id.clone();
         self.stick_to_bottom = true;
         self.scroll_to_bottom_requested = false;
+        self.compact_inactive_conversations(3);
         id
     }
 
@@ -969,6 +1035,13 @@ impl ChatState {
     /// aktif sohbetin erken DOM senkronizasyonuyla alt sıraya düşmesini engeller.
     /// Dönüş: Mevcut listeye yeni eklenen benzersiz sohbet sayısı.
     pub fn merge_remote_conversations(&mut self, remote_list: Vec<RemoteConversationItem>) -> usize {
+        // Uzun süreli oturumlarda 15 dakikadan eski silme tombstone'larını sınırlı tut
+        if self.deleted_remote_tombstones.len() > 64 {
+            let now_inst = Instant::now();
+            self.deleted_remote_tombstones
+                .retain(|_, ts| now_inst.saturating_duration_since(*ts).as_secs() < 900);
+        }
+
         // Daha önceden bellekte birikmiş olası bozuk sistem/hesap kayıtlarını ve silinmiş
         // (tombstone) sohbetleri temizle; silinen sohbet asla hortlamaz.
         self.conversations.retain(|c| {
@@ -1685,9 +1758,11 @@ impl ChatState {
                 .map(|m| {
                     let mut entrance = SpringValue::md3_emphasized(1.0);
                     entrance.snap(1.0);
-                    let parser = StreamParser::from_complete(&m.content);
+                    // Soğuk açılışta 50–300 etkin olmayan sohbetin tüm Markdown AST ağaçlarını
+                    // peşin ayrıştırmak yerine ham metni sakla; sohbet açılınca anında ayrıştırılır.
+                    let parser = StreamParser::from_raw_lazy(m.content);
                     let mut stream_fade = StreamFadeBuffer::new();
-                    stream_fade.mark_all_settled(blocks_rendered_char_len(parser.blocks()));
+                    stream_fade.mark_all_settled(0);
                     ChatMessage {
                         id: m.id,
                         role: m.role,
@@ -2733,5 +2808,60 @@ mod tests {
                 "Derin Chunk 6",
             ]
         );
+    }
+
+    #[test]
+    fn lazy_history_and_inactive_conversation_compaction_bound_parsed_blocks() {
+        let mut chat = ChatState::new();
+        let mut items = Vec::new();
+        for i in 1..=6 {
+            items.push(RemoteConversationItem {
+                remote_id: format!("compact_chat_{i:04}"),
+                title: format!("Sohbet {i}"),
+                pinned: false,
+            });
+        }
+        chat.merge_remote_conversations(items);
+
+        // Her sohbete zengin Markdown mesajları yükleyip sırayla gez
+        for i in 1..=6 {
+            let cid = format!("remote:compact_chat_{i:04}");
+            let (req, rid) = chat.begin_select_conversation(&cid).unwrap();
+            let _ = chat.accept_loaded_conversation(
+                req,
+                &rid,
+                Some(format!("Sohbet {i}")),
+                vec![RemoteConversationTurn {
+                    is_user: false,
+                    markdown: format!("## Başlık {i}\n\nUzun **kalın** metin ve `kod` bloğu."),
+                    image_urls: Vec::new(),
+                }],
+            );
+            // Farklı zaman damgaları için erişim zamanlarını kademelendir
+            if let Some(c) = chat.conversations.iter_mut().find(|c| c.summary.id == cid) {
+                c.summary.last_accessed_at = Some(Utc::now() - chrono::Duration::minutes(10 - i as i64));
+            }
+        }
+
+        // Son sohbete geçildiğinde yalnızca aktif + en son 3 sohbet ayrıştırılmış kalmalı,
+        // en eski sohbetlerin AST blokları sıkıştırılmış ama ham metinleri korunmuş olmalı
+        chat.compact_inactive_conversations(3);
+        let c1 = chat
+            .conversations
+            .iter()
+            .find(|c| c.summary.id == "remote:compact_chat_0001")
+            .unwrap();
+        assert!(!c1.messages[0].parser.has_parsed_blocks());
+        assert!(c1.messages[0].raw_content().contains("Başlık 1"));
+
+        // Sıkıştırılmış sohbet tekrar seçildiğinde blokları anında yeniden ayrıştırılmalı
+        let _ = chat.begin_select_conversation("remote:compact_chat_0001");
+        let c1_after = chat
+            .conversations
+            .iter()
+            .find(|c| c.summary.id == "remote:compact_chat_0001")
+            .unwrap();
+        assert!(c1_after.messages[0].parser.has_parsed_blocks());
+        assert!(!c1_after.messages[0].stream_fade.is_active());
     }
 }

@@ -28,6 +28,8 @@ Most desktop wrappers ship an entire Chromium instance just to render a chat box
 
 ## 📊 Before & After (Resource Usage)
 
+**Measured footprint:** **~490 MB** RAM during active streaming, automatically dropping to **~160 MB** (under 200 MB) with **0% CPU** and **0 FPS / ~0% GPU** after **45 seconds** of inactivity via WebView2 `TrySuspend` (`ICoreWebView2_3`), `LOW` memory target (`ICoreWebView2_19`), and native Rust `IdleSleep`.
+
 **Before — Browser / Heavy Wrapper:**
 
 <img width="963" height="42" alt="Before - Browser RAM Usage" src="https://github.com/user-attachments/assets/8cb6d869-c758-4ac1-9062-531c1f73d1b2" />

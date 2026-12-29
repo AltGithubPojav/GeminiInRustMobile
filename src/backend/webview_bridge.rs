@@ -4744,6 +4744,319 @@ pub fn safe_host_and_path(raw_uri: &str) -> String {
 pub const AUTH_LOSS_CONFIRM_DURATION: std::time::Duration =
     std::time::Duration::from_millis(2800);
 
+/// WebView2 GPU çocuk sürecini (`--type=gpu-process`) devre dışı bırakarak belirgin RAM tasarrufu
+/// sağlar. Etkileşimli Google girişi veya uzun yanıt akışı sırasında yazılımsal çizim CPU artışı
+/// oluşturursa tek satırda `false` yapılarak donanım GPU geri açılabilir.
+pub const WEBVIEW_DISABLE_GPU: bool = true;
+
+/// Gizli WebView2 köprüsünün tamamen boşta kaldıktan sonra `ICoreWebView2_3::TrySuspend` ile
+/// askıya alınmadan önce bekleyeceği hareketsizlik süresi (45 saniye).
+pub const IDLE_SUSPEND_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Çökme riski olmayan, yalın ve gizlilik-sertleştirilmiş WebView2 Chromium başlatma argümanlarını üretir.
+/// Bilinçli olarak `--single-process` veya agresif V8 heap sınırı kullanmaz.
+pub fn build_webview_browser_arguments(disable_gpu: bool) -> String {
+    let mut args = String::from(
+        "--disable-extensions \
+         --disable-background-networking \
+         --disable-component-update \
+         --disable-sync \
+         --mute-audio \
+         --disable-default-apps \
+         --disable-features=msWebOOUI,msPdfOOUI,Translate,OptimizationHints,MediaRouter \
+         --renderer-process-limit=1 \
+         --autoplay-policy=no-user-gesture-required \
+         --disable-breakpad \
+         --disable-crash-reporter \
+         --no-pings \
+         --disable-background-timer-throttling \
+         --disable-renderer-backgrounding \
+         --disable-backgrounding-occluded-windows",
+    );
+    if disable_gpu {
+        args.push_str(" --disable-gpu");
+    }
+    args
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuspendLifecycle {
+    Active,
+    Suspending {
+        generation: u64,
+        started_at: std::time::Instant,
+        cancel_requested: bool,
+    },
+    Suspended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeDecision {
+    AlreadyActive,
+    NeedResumeNow,
+    WaitForSuspendCompletion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuspendCompletionAction {
+    StaySuspended,
+    ResumeAndDrainQueued,
+    RestoreVisibleAndStayActive,
+}
+
+/// Yalnızca STA iş parçacığına ait, yarış-durumsuz (race-free) `TrySuspend` / `Resume`
+/// yaşam döngüsü durum makinesi.
+/// - Giriş penceresi açıkken, yanıt akarken, sohbet yüklenirken, sayfalama/model/medya
+///   veya gezinti aktifken kesinlikle askıya almaz.
+/// - Son tamamlanan etkinlikten itibaren en az 45 saniye tam hareketsizlik bekler.
+#[derive(Debug)]
+pub struct WebViewSuspendStateMachine {
+    lifecycle: SuspendLifecycle,
+    generation: u64,
+    suspend_supported: bool,
+    auth_visible: bool,
+    active_stream: bool,
+    active_load: bool,
+    navigation_in_flight: bool,
+    pending_model_ops: Vec<std::time::Instant>,
+    pending_sidebar_ops: Vec<std::time::Instant>,
+    pending_media_fetches: Vec<std::time::Instant>,
+    last_activity_at: std::time::Instant,
+}
+
+impl WebViewSuspendStateMachine {
+    const MODEL_OP_STALE_SECS: u64 = 18;
+    const SIDEBAR_OP_STALE_SECS: u64 = 20;
+    const MEDIA_OP_STALE_SECS: u64 = 12;
+    const SUSPENDING_STALL_SECS: u64 = 5;
+
+    pub fn new(now: std::time::Instant) -> Self {
+        Self {
+            lifecycle: SuspendLifecycle::Active,
+            generation: 0,
+            suspend_supported: true,
+            auth_visible: false,
+            active_stream: false,
+            active_load: false,
+            navigation_in_flight: false,
+            pending_model_ops: Vec::new(),
+            pending_sidebar_ops: Vec::new(),
+            pending_media_fetches: Vec::new(),
+            last_activity_at: now,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn lifecycle(&self) -> SuspendLifecycle {
+        self.lifecycle
+    }
+
+    pub fn mark_unsupported(&mut self) {
+        self.suspend_supported = false;
+        self.lifecycle = SuspendLifecycle::Active;
+    }
+
+    pub fn note_activity(&mut self, now: std::time::Instant) {
+        self.last_activity_at = now;
+    }
+
+    pub fn set_auth_visible(&mut self, visible: bool, now: std::time::Instant) {
+        self.auth_visible = visible;
+        self.last_activity_at = now;
+    }
+
+    pub fn set_active_stream(&mut self, active: bool, now: std::time::Instant) {
+        self.active_stream = active;
+        self.last_activity_at = now;
+    }
+
+    pub fn set_active_load(&mut self, active: bool, now: std::time::Instant) {
+        self.active_load = active;
+        self.last_activity_at = now;
+    }
+
+    pub fn set_navigation_in_flight(&mut self, in_flight: bool, now: std::time::Instant) {
+        self.navigation_in_flight = in_flight;
+        self.last_activity_at = now;
+    }
+
+    pub fn begin_model_op(&mut self, now: std::time::Instant) {
+        self.prune_stale_ops(now);
+        self.pending_model_ops.push(now);
+        self.last_activity_at = now;
+    }
+
+    pub fn finish_model_op(&mut self, now: std::time::Instant) {
+        self.prune_stale_ops(now);
+        if !self.pending_model_ops.is_empty() {
+            self.pending_model_ops.remove(0);
+        }
+        self.last_activity_at = now;
+    }
+
+    pub fn begin_sidebar_op(&mut self, now: std::time::Instant) {
+        self.prune_stale_ops(now);
+        self.pending_sidebar_ops.push(now);
+        self.last_activity_at = now;
+    }
+
+    pub fn finish_sidebar_op(&mut self, now: std::time::Instant) {
+        self.prune_stale_ops(now);
+        if !self.pending_sidebar_ops.is_empty() {
+            self.pending_sidebar_ops.remove(0);
+        }
+        self.last_activity_at = now;
+    }
+
+    pub fn begin_media_fetch(&mut self, now: std::time::Instant) {
+        self.prune_stale_ops(now);
+        self.pending_media_fetches.push(now);
+        self.last_activity_at = now;
+    }
+
+    pub fn finish_media_fetch(&mut self, now: std::time::Instant) {
+        self.prune_stale_ops(now);
+        if !self.pending_media_fetches.is_empty() {
+            self.pending_media_fetches.remove(0);
+        }
+        self.last_activity_at = now;
+    }
+
+    fn prune_stale_ops(&mut self, now: std::time::Instant) {
+        let model_max = std::time::Duration::from_secs(Self::MODEL_OP_STALE_SECS);
+        let sidebar_max = std::time::Duration::from_secs(Self::SIDEBAR_OP_STALE_SECS);
+        let media_max = std::time::Duration::from_secs(Self::MEDIA_OP_STALE_SECS);
+        self.pending_model_ops
+            .retain(|t| now.saturating_duration_since(*t) < model_max);
+        self.pending_sidebar_ops
+            .retain(|t| now.saturating_duration_since(*t) < sidebar_max);
+        self.pending_media_fetches
+            .retain(|t| now.saturating_duration_since(*t) < media_max);
+    }
+
+    pub fn is_busy(&mut self, now: std::time::Instant) -> bool {
+        self.prune_stale_ops(now);
+        self.auth_visible
+            || self.active_stream
+            || self.active_load
+            || self.navigation_in_flight
+            || !self.pending_model_ops.is_empty()
+            || !self.pending_sidebar_ops.is_empty()
+            || !self.pending_media_fetches.is_empty()
+    }
+
+    pub fn can_begin_suspend(&mut self, now: std::time::Instant) -> bool {
+        if !self.suspend_supported || !matches!(self.lifecycle, SuspendLifecycle::Active) {
+            return false;
+        }
+        if self.is_busy(now) {
+            return false;
+        }
+        now.saturating_duration_since(self.last_activity_at) >= IDLE_SUSPEND_COOLDOWN
+    }
+
+    /// Yalnızca `Active` ve tamamen boştayken bir sonraki tek-seferlik Win32 timer gecikmesini (ms)
+    /// döndürür; meşgul, askıda veya desteklenmeyen durumlarda `None` döner (0 arka plan tik).
+    pub fn remaining_cooldown_ms(&mut self, now: std::time::Instant) -> Option<u32> {
+        if !self.suspend_supported || !matches!(self.lifecycle, SuspendLifecycle::Active) {
+            return None;
+        }
+        if self.is_busy(now) {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.last_activity_at);
+        let remaining = IDLE_SUSPEND_COOLDOWN.saturating_sub(elapsed);
+        Some(remaining.as_millis().clamp(1_000, 60_000) as u32)
+    }
+
+    pub fn begin_suspend(&mut self, now: std::time::Instant) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        let gen = self.generation;
+        self.lifecycle = SuspendLifecycle::Suspending {
+            generation: gen,
+            started_at: now,
+            cancel_requested: false,
+        };
+        gen
+    }
+
+    /// Herhangi bir komut, JS çağrısı, gezinti veya giriş penceresi açma öncesinde çağrılır.
+    pub fn request_wake(&mut self, now: std::time::Instant) -> WakeDecision {
+        self.last_activity_at = now;
+        match &mut self.lifecycle {
+            SuspendLifecycle::Active => WakeDecision::AlreadyActive,
+            SuspendLifecycle::Suspended => {
+                self.lifecycle = SuspendLifecycle::Active;
+                WakeDecision::NeedResumeNow
+            }
+            SuspendLifecycle::Suspending {
+                cancel_requested, ..
+            } => {
+                *cancel_requested = true;
+                WakeDecision::WaitForSuspendCompletion
+            }
+        }
+    }
+
+    pub fn on_suspend_completed(
+        &mut self,
+        generation: u64,
+        succeeded: bool,
+        now: std::time::Instant,
+    ) -> SuspendCompletionAction {
+        let matches_active = matches!(
+            self.lifecycle,
+            SuspendLifecycle::Suspending { generation: g, .. } if g == generation
+        );
+        if !matches_active {
+            return if succeeded {
+                SuspendCompletionAction::ResumeAndDrainQueued
+            } else {
+                SuspendCompletionAction::RestoreVisibleAndStayActive
+            };
+        }
+
+        let cancelled = matches!(
+            self.lifecycle,
+            SuspendLifecycle::Suspending {
+                cancel_requested: true,
+                ..
+            }
+        );
+
+        if cancelled || self.is_busy(now) {
+            self.lifecycle = SuspendLifecycle::Active;
+            self.last_activity_at = now;
+            if succeeded {
+                SuspendCompletionAction::ResumeAndDrainQueued
+            } else {
+                SuspendCompletionAction::RestoreVisibleAndStayActive
+            }
+        } else if succeeded {
+            self.lifecycle = SuspendLifecycle::Suspended;
+            SuspendCompletionAction::StaySuspended
+        } else {
+            self.lifecycle = SuspendLifecycle::Active;
+            self.last_activity_at = now;
+            SuspendCompletionAction::RestoreVisibleAndStayActive
+        }
+    }
+
+    pub fn is_suspending_stalled(&self, now: std::time::Instant) -> bool {
+        matches!(
+            self.lifecycle,
+            SuspendLifecycle::Suspending { started_at, .. }
+                if now.saturating_duration_since(started_at)
+                    >= std::time::Duration::from_secs(Self::SUSPENDING_STALL_SECS)
+        )
+    }
+
+    pub fn force_recover_from_stall(&mut self, now: std::time::Instant) {
+        self.lifecycle = SuspendLifecycle::Active;
+        self.last_activity_at = now;
+    }
+}
+
 /// Oturum zaten doğrulanmışken sohbet değiştirme veya SPA yönlendirmesi sırasında oluşan
 /// anlık DOM boşluklarının sahte `AuthRequired` uyarısı üretmesini engeller.
 #[derive(Debug, Default)]
@@ -4826,11 +5139,12 @@ mod win_impl {
         is_gemini_app_route, safe_host_and_path,
     };
     use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::rc::{Rc, Weak};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
         ICoreWebView2Environment, ICoreWebView2EnvironmentOptions, ICoreWebView2Settings3,
-        ICoreWebView2Settings4, ICoreWebView2_2, COREWEBVIEW2_PERMISSION_STATE_DENY,
+        ICoreWebView2Settings4, ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_3,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
     };
     use webview2_com::{
         take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
@@ -4838,7 +5152,7 @@ mod win_impl {
         CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
         GetCookiesCompletedHandler, NavigationCompletedEventHandler,
         NavigationStartingEventHandler, PermissionRequestedEventHandler, SourceChangedEventHandler,
-        WebMessageReceivedEventHandler,
+        TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
     };
     use windows::core::{w, Interface, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -4853,12 +5167,16 @@ mod win_impl {
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetMessageW, GetWindowLongPtrW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE,
-        MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW,
-        SW_SHOWNOACTIVATE, WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW, WS_EX_APPWINDOW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        GetMessageW, GetWindowLongPtrW, KillTimer, PostQuitMessage, RegisterClassW,
+        SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNOACTIVATE, WM_CLOSE, WM_DESTROY, WM_SIZE,
+        WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_OVERLAPPEDWINDOW,
     };
+
+    const IDLE_SUSPEND_TIMER_ID: usize = 0x5756;
+    const SUSPEND_FAILSAFE_TIMER_ID: usize = 0x5757;
 
     /// Gizli WebView2 penceresini `SetIsVisible(false)` ile uyutup Chromium IntersectionObserver
     /// ve portal motorunu dondurmak yerine ekran dışında (`-24000, -24000`, `TOOLWINDOW | NOACTIVATE`,
@@ -4871,6 +5189,7 @@ mod win_impl {
 
     struct StaContext {
         hwnd: HWND,
+        self_weak: Weak<RefCell<StaContext>>,
         controller: Option<ICoreWebView2Controller>,
         webview: Option<ICoreWebView2>,
         job_handle: Option<HANDLE>,
@@ -4880,6 +5199,10 @@ mod win_impl {
         egui_ctx: egui::Context,
         auth_visible: bool,
         pending_commands: Vec<BridgeCommand>,
+        /// `TrySuspend` tamamlanmayı beklerken gelen komutların yarış olmadan sırayla işleneceği kuyruk.
+        post_resume_commands: Vec<BridgeCommand>,
+        /// Yalnızca STA iş parçacığında yaşayan boşta `TrySuspend` / `Resume` durum makinesi.
+        suspend_sm: WebViewSuspendStateMachine,
         /// Hızlı sohbet değiştirme yarışlarını (race condition) elemek için en son yükleme isteği.
         latest_load_request_id: u64,
         /// Tam sayfa gezintisi olursa yükleme gözlemcisini kaldığı yerden sürdürecek hedef.
@@ -4898,8 +5221,78 @@ mod win_impl {
             self.egui_ctx.request_repaint();
         }
 
+        fn kill_suspend_timers(&self) {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), IDLE_SUSPEND_TIMER_ID);
+                let _ = KillTimer(Some(self.hwnd), SUSPEND_FAILSAFE_TIMER_ID);
+            }
+        }
+
+        /// Yalnızca WebView2 tamamen boşta ve gizliyken tek-seferlik 45 sn Win32 zamanlayıcısı kurar;
+        /// meşgul veya askıda iken zamanlayıcı tamamen kapalıdır (0 CPU, 0 egui repaint).
+        fn schedule_idle_suspend_timer(&mut self) {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), IDLE_SUSPEND_TIMER_ID);
+            }
+            if self.webview.is_none() || self.controller.is_none() {
+                return;
+            }
+            let now = std::time::Instant::now();
+            if let Some(delay_ms) = self.suspend_sm.remaining_cooldown_ms(now) {
+                unsafe {
+                    let _ = SetTimer(Some(self.hwnd), IDLE_SUSPEND_TIMER_ID, delay_ms, None);
+                }
+            }
+        }
+
+        fn resume_webview_immediately(&mut self) {
+            if let Some(wv) = &self.webview {
+                if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
+                    unsafe {
+                        if let Err(err) = wv3.Resume() {
+                            tracing::debug!(
+                                "ICoreWebView2_3::Resume uyarısı: {}",
+                                scrub(&err.to_string())
+                            );
+                        } else {
+                            tracing::debug!("WebView2 uykudan uyandırıldı (ICoreWebView2_3::Resume)");
+                        }
+                    }
+                }
+            }
+            if let Some(ctrl) = &self.controller {
+                unsafe {
+                    let _ = ctrl.SetIsVisible(true);
+                }
+            }
+            self.resize_controller_to_client();
+        }
+
+        /// Herhangi bir komut, JS yürütme veya pencere gösterme öncesinde WebView2'nin aktif
+        /// olduğundan emin olur; `TrySuspend` havadaysa yarışı önlemek için komutu sıraya alır.
+        fn ensure_awake_or_queue(&mut self, cmd: BridgeCommand) -> Option<BridgeCommand> {
+            let now = std::time::Instant::now();
+            match self.suspend_sm.request_wake(now) {
+                WakeDecision::AlreadyActive => {
+                    self.schedule_idle_suspend_timer();
+                    Some(cmd)
+                }
+                WakeDecision::NeedResumeNow => {
+                    self.resume_webview_immediately();
+                    self.schedule_idle_suspend_timer();
+                    Some(cmd)
+                }
+                WakeDecision::WaitForSuspendCompletion => {
+                    self.post_resume_commands.push(cmd);
+                    None
+                }
+            }
+        }
+
         fn set_window_visible(&mut self, visible: bool) {
+            let now = std::time::Instant::now();
             self.auth_visible = visible;
+            self.suspend_sm.set_auth_visible(visible, now);
             unsafe {
                 if visible {
                     SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, WS_EX_APPWINDOW.0 as isize);
@@ -4935,10 +5328,11 @@ mod win_impl {
             self.resize_controller_to_client();
             if let Some(ctrl) = &self.controller {
                 unsafe {
-                    // Chromium'un portal/DOM motorunu dondurmaması için her zaman görünür-aktif tut
+                    // Aktif modda Chromium'un portal/DOM motorunu dondurmaması için görünür tut
                     let _ = ctrl.SetIsVisible(true);
                 }
             }
+            self.schedule_idle_suspend_timer();
             self.emit(BridgeEvent::AuthWindowVisibilityChanged(visible));
         }
 
@@ -5094,6 +5488,8 @@ mod win_impl {
 
         fn handle_command(&mut self, cmd: BridgeCommand) -> bool {
             if matches!(cmd, BridgeCommand::Shutdown) {
+                self.kill_suspend_timers();
+                self.post_resume_commands.clear();
                 if let Some(ctrl) = self.controller.take() {
                     unsafe {
                         let _ = ctrl.Close();
@@ -5121,6 +5517,11 @@ mod win_impl {
                 return false;
             }
 
+            let Some(cmd) = self.ensure_awake_or_queue(cmd) else {
+                return false;
+            };
+            let now = std::time::Instant::now();
+
             match cmd {
                 BridgeCommand::SendPrompt {
                     turn_id,
@@ -5131,8 +5532,9 @@ mod win_impl {
                 } => {
                     self.active_load_target = None;
                     self.active_stream_turn_id = Some(turn_id);
-                    self.auth_guard
-                        .on_navigation_or_load_activity(std::time::Instant::now());
+                    self.suspend_sm.set_active_load(false, now);
+                    self.suspend_sm.set_active_stream(true, now);
+                    self.auth_guard.on_navigation_or_load_activity(now);
                     #[derive(Serialize)]
                     struct JsPromptPayload<'a> {
                         turn_id: u64,
@@ -5156,6 +5558,7 @@ mod win_impl {
                 }
                 BridgeCommand::StopGeneration => {
                     self.active_stream_turn_id = None;
+                    self.suspend_sm.set_active_stream(false, now);
                     self.execute_js(
                         "window.__geminiDesktop && window.__geminiDesktop.stopGeneration();",
                     );
@@ -5163,9 +5566,10 @@ mod win_impl {
                 BridgeCommand::NewChat => {
                     self.active_load_target = None;
                     self.active_stream_turn_id = None;
+                    self.suspend_sm.set_active_load(false, now);
+                    self.suspend_sm.set_active_stream(false, now);
                     self.latest_load_request_id = self.latest_load_request_id.wrapping_add(1);
-                    self.auth_guard
-                        .on_navigation_or_load_activity(std::time::Instant::now());
+                    self.auth_guard.on_navigation_or_load_activity(now);
                     self.execute_js("window.__geminiDesktop && window.__geminiDesktop.newChat();");
                 }
                 BridgeCommand::SelectConversation {
@@ -5175,8 +5579,8 @@ mod win_impl {
                 } => {
                     self.latest_load_request_id = request_id;
                     self.active_load_target = Some((request_id, remote_id.clone()));
-                    self.auth_guard
-                        .on_navigation_or_load_activity(std::time::Instant::now());
+                    self.suspend_sm.set_active_load(true, now);
+                    self.auth_guard.on_navigation_or_load_activity(now);
                     if let Ok(json_id) = serde_json::to_string(&remote_id) {
                         self.execute_js(&format!(
                             "window.__geminiDesktop && window.__geminiDesktop.selectConversation({request_id}, {json_id}, {force_navigate});"
@@ -5184,6 +5588,7 @@ mod win_impl {
                     }
                 }
                 BridgeCommand::LoadMoreConversations { request_id } => {
+                    self.suspend_sm.begin_sidebar_op(now);
                     // Sayfalama sırasında Chromium IntersectionObserver'ının kesinlikle canlı kalması
                     // için görünürlük bayrağını (ekran dışı TOOLWINDOW üzerinde) pekiştir
                     if let Some(ctrl) = &self.controller {
@@ -5196,6 +5601,7 @@ mod win_impl {
                     ));
                 }
                 BridgeCommand::DeleteConversation { remote_id } => {
+                    self.suspend_sm.begin_sidebar_op(now);
                     if self
                         .active_load_target
                         .as_ref()
@@ -5203,6 +5609,7 @@ mod win_impl {
                         .unwrap_or(false)
                     {
                         self.active_load_target = None;
+                        self.suspend_sm.set_active_load(false, now);
                     }
                     if let Some(ctrl) = &self.controller {
                         unsafe {
@@ -5232,8 +5639,10 @@ mod win_impl {
                         // about:blank veya gemini.google.com/ kökündeysek doğrudan /app'e git ve
                         // yükleme tamamlanır tamamlanmaz canlı model taramasını tetikle
                         self.pending_model_refresh_after_nav = true;
+                        self.suspend_sm.begin_model_op(now);
                         self.navigate_to_gemini_app();
                     } else {
+                        self.suspend_sm.begin_model_op(now);
                         self.sync_cookies();
                         self.execute_js(
                             "window.__geminiDesktop && window.__geminiDesktop.refreshModels();",
@@ -5244,6 +5653,7 @@ mod win_impl {
                     request_id,
                     model_name,
                 } => {
+                    self.suspend_sm.begin_model_op(now);
                     if let Ok(json_name) = serde_json::to_string(&model_name) {
                         self.execute_js(&format!(
                             "window.__geminiDesktop && window.__geminiDesktop.selectModel({request_id}, {json_name});"
@@ -5251,6 +5661,7 @@ mod win_impl {
                     }
                 }
                 BridgeCommand::SelectThinkingLevel { request_id, level } => {
+                    self.suspend_sm.begin_model_op(now);
                     let key = level.as_key();
                     if let Ok(json_lvl) = serde_json::to_string(key) {
                         self.execute_js(&format!(
@@ -5259,11 +5670,13 @@ mod win_impl {
                     }
                 }
                 BridgeCommand::SyncAll => {
+                    self.suspend_sm.begin_sidebar_op(now);
                     self.sync_cookies();
                     self.execute_js("window.__geminiDesktop && window.__geminiDesktop.syncAll();");
                 }
                 BridgeCommand::FetchMedia { request_id, url } => {
                     if let Ok(json_url) = serde_json::to_string(&url) {
+                        self.suspend_sm.begin_media_fetch(now);
                         self.execute_js(&format!(
                             "window.__geminiDesktop && window.__geminiDesktop.fetchMedia({request_id}, {json_url});"
                         ));
@@ -5284,6 +5697,7 @@ mod win_impl {
                     }
                 }
                 BridgeCommand::ReloadSession => {
+                    self.suspend_sm.set_navigation_in_flight(true, now);
                     if let Some(wv) = &self.webview {
                         let wide: Vec<u16> = GEMINI_HOME_URL
                             .encode_utf16()
@@ -5296,6 +5710,10 @@ mod win_impl {
                 }
                 BridgeCommand::SignOut => {
                     self.cookie_vault.clear();
+                    self.active_load_target = None;
+                    self.active_stream_turn_id = None;
+                    self.suspend_sm.set_active_load(false, now);
+                    self.suspend_sm.set_active_stream(false, now);
                     self.auth_guard.on_explicit_sign_out();
                     if let Some(wv) = &self.webview {
                         if let Ok(wv2) = wv.cast::<ICoreWebView2_2>() {
@@ -5318,6 +5736,7 @@ mod win_impl {
                 }
                 BridgeCommand::Shutdown => unreachable!(),
             }
+            self.schedule_idle_suspend_timer();
             false
         }
 
@@ -5386,6 +5805,105 @@ mod win_impl {
         }
     }
 
+    /// STA iş parçacığında `RefCell` yeniden-giriş güvenliği korunarak `ICoreWebView2_3::TrySuspend`
+    /// başlatır. WebView2 gereği `TrySuspend` öncesi `SetIsVisible(false)` uygulanır; başarısızlık
+    /// veya araya giren komut durumunda görünürlük ve `Resume()` kesintisiz geri alınır.
+    fn try_begin_idle_suspend(state: &Rc<RefCell<StaContext>>) {
+        let setup = {
+            let Ok(mut ctx) = state.try_borrow_mut() else {
+                return;
+            };
+            let now = std::time::Instant::now();
+            if !ctx.suspend_sm.can_begin_suspend(now) {
+                ctx.schedule_idle_suspend_timer();
+                return;
+            }
+            let (Some(wv), Some(ctrl)) = (ctx.webview.clone(), ctx.controller.clone()) else {
+                return;
+            };
+            let Ok(wv3) = wv.cast::<ICoreWebView2_3>() else {
+                ctx.suspend_sm.mark_unsupported();
+                tracing::debug!("ICoreWebView2_3 desteklenmiyor; idle TrySuspend devre dışı");
+                return;
+            };
+
+            // Microsoft WebView2 kuralı: TrySuspend yalnızca IsVisible == FALSE iken başarılı olur
+            unsafe {
+                let _ = ctrl.SetIsVisible(false);
+            }
+            let gen = ctx.suspend_sm.begin_suspend(now);
+            let hwnd = ctx.hwnd;
+            unsafe {
+                let _ = KillTimer(Some(hwnd), IDLE_SUSPEND_TIMER_ID);
+                let _ = SetTimer(Some(hwnd), SUSPEND_FAILSAFE_TIMER_ID, 5_000, None);
+            }
+            (wv3, gen)
+        };
+
+        let (wv3, generation) = setup;
+        let state_cb = Rc::clone(state);
+        let handler = TrySuspendCompletedHandler::create(Box::new(move |res, is_successful| {
+            let succeeded = res.is_ok() && is_successful;
+            finish_try_suspend(&state_cb, generation, succeeded);
+            Ok(())
+        }));
+
+        if let Err(err) = unsafe { wv3.TrySuspend(&handler) } {
+            tracing::debug!(
+                "ICoreWebView2_3::TrySuspend çağrısı başarısız: {}",
+                scrub(&err.to_string())
+            );
+            finish_try_suspend(state, generation, false);
+        }
+    }
+
+    fn finish_try_suspend(state: &Rc<RefCell<StaContext>>, generation: u64, succeeded: bool) {
+        let queued_to_run = {
+            let Ok(mut ctx) = state.try_borrow_mut() else {
+                return;
+            };
+            unsafe {
+                let _ = KillTimer(Some(ctx.hwnd), SUSPEND_FAILSAFE_TIMER_ID);
+            }
+            let now = std::time::Instant::now();
+            match ctx.suspend_sm.on_suspend_completed(generation, succeeded, now) {
+                SuspendCompletionAction::StaySuspended => {
+                    tracing::debug!("WebView2 boşta askıya alındı (ICoreWebView2_3::TrySuspend)");
+                    Vec::new()
+                }
+                SuspendCompletionAction::ResumeAndDrainQueued => {
+                    ctx.resume_webview_immediately();
+                    let queued = std::mem::take(&mut ctx.post_resume_commands);
+                    if queued.is_empty() {
+                        ctx.schedule_idle_suspend_timer();
+                    }
+                    queued
+                }
+                SuspendCompletionAction::RestoreVisibleAndStayActive => {
+                    if let Some(ctrl) = &ctx.controller {
+                        unsafe {
+                            let _ = ctrl.SetIsVisible(true);
+                        }
+                    }
+                    ctx.resize_controller_to_client();
+                    let queued = std::mem::take(&mut ctx.post_resume_commands);
+                    ctx.schedule_idle_suspend_timer();
+                    queued
+                }
+            }
+        };
+
+        if !queued_to_run.is_empty() {
+            if let Ok(mut ctx) = state.try_borrow_mut() {
+                for cmd in queued_to_run {
+                    if ctx.handle_command(cmd) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     unsafe extern "system" fn bridge_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -5401,6 +5919,38 @@ mod win_impl {
                         guard.process_all_queued_commands();
                     }
                     return LRESULT(0);
+                }
+                WM_TIMER => {
+                    let timer_id = wparam.0;
+                    if timer_id == IDLE_SUSPEND_TIMER_ID {
+                        let _ = KillTimer(Some(hwnd), IDLE_SUSPEND_TIMER_ID);
+                        let state_rc = ctx_cell
+                            .try_borrow()
+                            .ok()
+                            .and_then(|g| g.self_weak.upgrade());
+                        if let Some(rc) = state_rc {
+                            try_begin_idle_suspend(&rc);
+                        }
+                        return LRESULT(0);
+                    }
+                    if timer_id == SUSPEND_FAILSAFE_TIMER_ID {
+                        let _ = KillTimer(Some(hwnd), SUSPEND_FAILSAFE_TIMER_ID);
+                        if let Ok(mut guard) = ctx_cell.try_borrow_mut() {
+                            let now = std::time::Instant::now();
+                            if guard.suspend_sm.is_suspending_stalled(now) {
+                                guard.suspend_sm.force_recover_from_stall(now);
+                                guard.resume_webview_immediately();
+                                let queued = std::mem::take(&mut guard.post_resume_commands);
+                                for cmd in queued {
+                                    if guard.handle_command(cmd) {
+                                        break;
+                                    }
+                                }
+                                guard.schedule_idle_suspend_timer();
+                            }
+                        }
+                        return LRESULT(0);
+                    }
                 }
                 WM_SIZE => {
                     if let Ok(guard) = ctx_cell.try_borrow() {
@@ -5421,10 +5971,13 @@ mod win_impl {
                                 "window.__geminiDesktop && window.__geminiDesktop.syncAll();",
                             );
                         }
+                        guard.schedule_idle_suspend_timer();
                     }
                     return LRESULT(0);
                 }
                 WM_DESTROY => {
+                    let _ = KillTimer(Some(hwnd), IDLE_SUSPEND_TIMER_ID);
+                    let _ = KillTimer(Some(hwnd), SUSPEND_FAILSAFE_TIMER_ID);
                     PostQuitMessage(0);
                     return LRESULT(0);
                 }
@@ -5506,6 +6059,7 @@ mod win_impl {
 
         let state = Rc::new(RefCell::new(StaContext {
             hwnd,
+            self_weak: Weak::new(),
             controller: None,
             webview: None,
             job_handle,
@@ -5515,12 +6069,15 @@ mod win_impl {
             egui_ctx: egui_ctx.clone(),
             auth_visible: false,
             pending_commands: Vec::new(),
+            post_resume_commands: Vec::new(),
+            suspend_sm: WebViewSuspendStateMachine::new(std::time::Instant::now()),
             latest_load_request_id: 0,
             active_load_target: None,
             active_stream_turn_id: None,
             pending_model_refresh_after_nav: false,
             auth_guard: AuthLossGuard::default(),
         }));
+        state.borrow_mut().self_weak = Rc::downgrade(&state);
 
         let state_raw_ptr = Rc::as_ptr(&state) as isize;
         unsafe {
@@ -5535,12 +6092,10 @@ mod win_impl {
 
         let options = CoreWebView2EnvironmentOptions::default();
         unsafe {
-            // Gizlilik & telemetri sertleştirmesi + ekran dışı pencerede Base UI portal ve
-            // zamanlayıcıların Chromium tarafından dondurulmasını engelleyen bayraklar.
-            options.set_additional_browser_arguments(
-                "--disable-features=msWebOOUI,msPdfOOUI --autoplay-policy=no-user-gesture-required --disable-breakpad --disable-crash-reporter --no-pings --disable-background-networking --disable-component-update --disable-sync --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows"
-                    .to_owned(),
-            );
+            // Yalın, çökme-güvenli Chromium bayrakları (`WEBVIEW_DISABLE_GPU` tek satırda değiştirilebilir)
+            options.set_additional_browser_arguments(build_webview_browser_arguments(
+                WEBVIEW_DISABLE_GPU,
+            ));
         }
         let options_iface: ICoreWebView2EnvironmentOptions = options.into();
 
@@ -5619,6 +6174,25 @@ mod win_impl {
                             }
                         }
 
+                        // Düşük Bellek Hedef Düzeyi (`ICoreWebView2_19`): eski WebView2 sürümlerinde
+                        // mevcut değilse sessizce atlanır, asla panik yapmaz.
+                        if let Ok(wv19) = webview.cast::<ICoreWebView2_19>() {
+                            unsafe {
+                                if let Err(err) = wv19.SetMemoryUsageTargetLevel(
+                                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                                ) {
+                                    tracing::debug!(
+                                        "ICoreWebView2_19 SetMemoryUsageTargetLevel(LOW) atlandı: {}",
+                                        scrub(&err.to_string())
+                                    );
+                                } else {
+                                    tracing::info!(
+                                        "WebView2 bellek kullanım hedefi LOW olarak ayarlandı (ICoreWebView2_19)"
+                                    );
+                                }
+                            }
+                        }
+
                         // İzin Kilidi: konum, kamera, mikrofon, bildirim, pano okuma vb. tüm hassas
                         // tarayıcı izinlerini varsayılan olarak kesin reddet.
                         let mut perm_token = 0i64;
@@ -5638,6 +6212,7 @@ mod win_impl {
 
                         // Navigasyon Sınırlandırması: yalnızca Gemini ve Google kimlik doğrulama
                         // alan adlarına geçişe izin ver; harici veya tehlikeli adresleri iptal et.
+                        let state_nav_start = Rc::clone(&state_ctrl);
                         let mut nav_start_token = 0i64;
                         let nav_start_handler = NavigationStartingEventHandler::create(Box::new(
                             move |_, args| {
@@ -5653,7 +6228,13 @@ mod win_impl {
                                             unsafe {
                                                 let _ = args.SetCancel(true);
                                             }
+                                            return Ok(());
                                         }
+                                    }
+                                    if let Ok(mut ctx) = state_nav_start.try_borrow_mut() {
+                                        ctx.suspend_sm
+                                            .set_navigation_in_flight(true, std::time::Instant::now());
+                                        ctx.schedule_idle_suspend_timer();
                                     }
                                 }
                                 Ok(())
@@ -5747,8 +6328,11 @@ mod win_impl {
                             ctx.controller = Some(ctrl);
                             ctx.webview = Some(webview.clone());
                             ctx.resize_controller_to_client();
+                            ctx.suspend_sm
+                                .set_navigation_in_flight(true, std::time::Instant::now());
                             ctx.emit(BridgeEvent::StatusChanged(BridgeStatus::Connecting));
                             ctx.flush_pending_after_ready();
+                            ctx.schedule_idle_suspend_timer();
                         }
 
                         let home_wide: Vec<u16> = GEMINI_HOME_URL
@@ -5803,6 +6387,7 @@ mod win_impl {
 
         {
             let mut guard = state.borrow_mut();
+            guard.kill_suspend_timers();
             guard.cookie_vault.clear();
             if let Some(ctrl) = guard.controller.take() {
                 unsafe {
@@ -5851,20 +6436,34 @@ mod win_impl {
 
         if is_auth_or_consent_uri(&uri) {
             let mut ctx = state.borrow_mut();
+            let now = std::time::Instant::now();
+            if is_completed {
+                ctx.suspend_sm.set_navigation_in_flight(false, now);
+            } else {
+                ctx.suspend_sm.note_activity(now);
+            }
             ctx.active_load_target = None;
+            ctx.suspend_sm.set_active_load(false, now);
             ctx.auth_guard.on_hard_auth_redirect();
             ctx.emit(BridgeEvent::AuthRedirectRequired);
             if is_completed && ctx.pending_model_refresh_after_nav {
                 ctx.pending_model_refresh_after_nav = false;
+                ctx.suspend_sm.finish_model_op(now);
                 ctx.emit(BridgeEvent::ModelsSyncFailed {
                     reason: format!("stage=auth_required url={}", safe_host_and_path(&uri)),
                     active_model: None,
                 });
             }
+            ctx.schedule_idle_suspend_timer();
         } else if lower.starts_with("https://gemini.google.com") {
             let mut ctx = state.borrow_mut();
-            ctx.auth_guard
-                .on_navigation_or_load_activity(std::time::Instant::now());
+            let now = std::time::Instant::now();
+            if is_completed {
+                ctx.suspend_sm.set_navigation_in_flight(false, now);
+            } else {
+                ctx.suspend_sm.note_activity(now);
+            }
+            ctx.auth_guard.on_navigation_or_load_activity(now);
             ctx.resize_controller_to_client();
             ctx.sync_cookies();
             ctx.execute_js("window.__geminiDesktop && window.__geminiDesktop.syncAll();");
@@ -5878,6 +6477,7 @@ mod win_impl {
                 } else {
                     // /app yönlendirmesi yine de /app dışına düştüyse sonsuz döngüye girmeden teşhis bildir
                     ctx.pending_model_refresh_after_nav = false;
+                    ctx.suspend_sm.finish_model_op(now);
                     ctx.emit(BridgeEvent::ModelsSyncFailed {
                         reason: format!("stage=not_app_route url={}", safe_host_and_path(&uri)),
                         active_model: None,
@@ -5918,6 +6518,12 @@ mod win_impl {
                     }
                 }
             }
+            ctx.schedule_idle_suspend_timer();
+        } else if is_completed {
+            let mut ctx = state.borrow_mut();
+            ctx.suspend_sm
+                .set_navigation_in_flight(false, std::time::Instant::now());
+            ctx.schedule_idle_suspend_timer();
         }
     }
 
@@ -5925,10 +6531,14 @@ mod win_impl {
         let Ok(parsed) = serde_json::from_str::<IncomingWebMessage>(raw_json) else {
             return;
         };
+        let now = std::time::Instant::now();
 
         match parsed {
             IncomingWebMessage::StreamStarted { turn_id } => {
-                state.borrow().emit(BridgeEvent::StreamStarted { turn_id });
+                let mut ctx = state.borrow_mut();
+                ctx.suspend_sm.set_active_stream(true, now);
+                ctx.schedule_idle_suspend_timer();
+                ctx.emit(BridgeEvent::StreamStarted { turn_id });
             }
             IncomingWebMessage::StreamSnapshot {
                 turn_id,
@@ -5938,7 +6548,9 @@ mod win_impl {
                 remote_title,
             } => {
                 let image_urls = images.into_iter().map(|i| (i.alt, i.url)).collect();
-                state.borrow().emit(BridgeEvent::StreamSnapshot {
+                let mut ctx = state.borrow_mut();
+                ctx.suspend_sm.set_active_stream(true, now);
+                ctx.emit(BridgeEvent::StreamSnapshot {
                     turn_id,
                     markdown,
                     image_urls,
@@ -5958,6 +6570,9 @@ mod win_impl {
                 if ctx.active_stream_turn_id == Some(turn_id) {
                     ctx.active_stream_turn_id = None;
                 }
+                let still_streaming = ctx.active_stream_turn_id.is_some();
+                ctx.suspend_sm.set_active_stream(still_streaming, now);
+                ctx.schedule_idle_suspend_timer();
                 ctx.emit(BridgeEvent::StreamCompleted {
                     turn_id,
                     final_markdown: markdown,
@@ -5971,6 +6586,9 @@ mod win_impl {
                 if ctx.active_stream_turn_id == Some(turn_id) {
                     ctx.active_stream_turn_id = None;
                 }
+                let still_streaming = ctx.active_stream_turn_id.is_some();
+                ctx.suspend_sm.set_active_stream(still_streaming, now);
+                ctx.schedule_idle_suspend_timer();
                 ctx.emit(BridgeEvent::StreamError {
                     turn_id,
                     reason: scrub(&reason),
@@ -5981,7 +6599,10 @@ mod win_impl {
                 remote_id,
                 title,
             } => {
-                state.borrow().emit(BridgeEvent::ConversationBound {
+                let mut ctx = state.borrow_mut();
+                ctx.suspend_sm.note_activity(now);
+                ctx.schedule_idle_suspend_timer();
+                ctx.emit(BridgeEvent::ConversationBound {
                     turn_id,
                     remote_id,
                     title,
@@ -5996,7 +6617,10 @@ mod win_impl {
                         pinned: c.pinned,
                     })
                     .collect();
-                state.borrow().emit(BridgeEvent::ConversationsSynced {
+                let mut ctx = state.borrow_mut();
+                ctx.suspend_sm.finish_sidebar_op(now);
+                ctx.schedule_idle_suspend_timer();
+                ctx.emit(BridgeEvent::ConversationsSynced {
                     items: mapped,
                     has_more,
                 });
@@ -6024,7 +6648,10 @@ mod win_impl {
                         pinned: c.pinned,
                     })
                     .collect();
-                state.borrow().emit(BridgeEvent::ConversationsPageLoaded {
+                let mut ctx = state.borrow_mut();
+                ctx.suspend_sm.finish_sidebar_op(now);
+                ctx.schedule_idle_suspend_timer();
+                ctx.emit(BridgeEvent::ConversationsPageLoaded {
                     request_id,
                     items: mapped,
                     added_count,
@@ -6053,6 +6680,9 @@ mod win_impl {
                 {
                     ctx.active_load_target = None;
                 }
+                let still_loading = ctx.active_load_target.is_some();
+                ctx.suspend_sm.set_active_load(still_loading, now);
+                ctx.schedule_idle_suspend_timer();
                 ctx.auth_guard.on_authenticated();
                 let mapped_turns = turns
                     .into_iter()
@@ -6086,6 +6716,9 @@ mod win_impl {
                 {
                     ctx.active_load_target = None;
                 }
+                let still_loading = ctx.active_load_target.is_some();
+                ctx.suspend_sm.set_active_load(still_loading, now);
+                ctx.schedule_idle_suspend_timer();
                 ctx.emit(BridgeEvent::ConversationLoadFailed {
                     request_id,
                     remote_id,
@@ -6104,7 +6737,10 @@ mod win_impl {
                         safe_reason.as_deref().unwrap_or("unknown")
                     );
                 }
-                state.borrow().emit(BridgeEvent::ConversationDeleteResult {
+                let mut ctx = state.borrow_mut();
+                ctx.suspend_sm.finish_sidebar_op(now);
+                ctx.schedule_idle_suspend_timer();
+                ctx.emit(BridgeEvent::ConversationDeleteResult {
                     remote_id,
                     succeeded,
                     reason: safe_reason,
@@ -6120,7 +6756,10 @@ mod win_impl {
                     avatar_url,
                     plan: SubscriptionTier::from_detected_text(&plan),
                 };
-                state.borrow().emit(BridgeEvent::ProfileSynced(profile));
+                let mut ctx = state.borrow_mut();
+                ctx.suspend_sm.note_activity(now);
+                ctx.schedule_idle_suspend_timer();
+                ctx.emit(BridgeEvent::ProfileSynced(profile));
             }
             IncomingWebMessage::Models {
                 active_model,
@@ -6149,7 +6788,10 @@ mod win_impl {
                         scrub(&active_model)
                     );
                     tracing::warn!("Model listesi Rust filtresi tarafından reddedildi: {diag}");
-                    state.borrow().emit(BridgeEvent::ModelsSyncFailed {
+                    let mut ctx = state.borrow_mut();
+                    ctx.suspend_sm.finish_model_op(now);
+                    ctx.schedule_idle_suspend_timer();
+                    ctx.emit(BridgeEvent::ModelsSyncFailed {
                         reason: diag,
                         active_model: is_valid_model_label(&active_model).then_some(active_model),
                     });
@@ -6168,7 +6810,10 @@ mod win_impl {
                 let parsed_thinking = thinking_level
                     .as_deref()
                     .and_then(ThinkingLevel::from_detected_text);
-                state.borrow().emit(BridgeEvent::ModelsSynced {
+                let mut ctx = state.borrow_mut();
+                ctx.suspend_sm.finish_model_op(now);
+                ctx.schedule_idle_suspend_timer();
+                ctx.emit(BridgeEvent::ModelsSynced {
                     active_model: clean_active,
                     models,
                     thinking_level: parsed_thinking,
@@ -6186,7 +6831,10 @@ mod win_impl {
                     #[cfg(debug_assertions)]
                     eprintln!("[gemini-desktop] Model seçici DOM teşhis: {safe_diag}");
                 }
-                state.borrow().emit(BridgeEvent::ModelsSyncFailed {
+                let mut ctx = state.borrow_mut();
+                ctx.suspend_sm.finish_model_op(now);
+                ctx.schedule_idle_suspend_timer();
+                ctx.emit(BridgeEvent::ModelsSyncFailed {
                     reason: scrub(&reason),
                     active_model: active_model.filter(|s| is_valid_model_label(s)),
                 });
@@ -6227,7 +6875,10 @@ mod win_impl {
                 let parsed_thinking = thinking_level
                     .as_deref()
                     .and_then(ThinkingLevel::from_detected_text);
-                state.borrow().emit(BridgeEvent::ModelSelectionVerified {
+                let mut ctx = state.borrow_mut();
+                ctx.suspend_sm.finish_model_op(now);
+                ctx.schedule_idle_suspend_timer();
+                ctx.emit(BridgeEvent::ModelSelectionVerified {
                     request_id,
                     requested_model,
                     actual_model: clean_actual,
@@ -6251,7 +6902,10 @@ mod win_impl {
                     .as_deref()
                     .and_then(ThinkingLevel::from_detected_text);
                 let verified_ok = succeeded && act_lvl == Some(req_lvl);
-                state.borrow().emit(BridgeEvent::ThinkingLevelVerified {
+                let mut ctx = state.borrow_mut();
+                ctx.suspend_sm.finish_model_op(now);
+                ctx.schedule_idle_suspend_timer();
+                ctx.emit(BridgeEvent::ThinkingLevelVerified {
                     request_id,
                     requested_level: req_lvl,
                     actual_level: act_lvl,
@@ -6263,23 +6917,31 @@ mod win_impl {
                 request_id,
                 mime,
                 data,
-            } => match base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) {
-                Ok(bytes) if !bytes.is_empty() => {
-                    state.borrow().emit(BridgeEvent::MediaFetchSuccess {
-                        request_id,
-                        bytes,
-                        mime_type: mime,
-                    });
+            } => {
+                let mut ctx = state.borrow_mut();
+                ctx.suspend_sm.finish_media_fetch(now);
+                ctx.schedule_idle_suspend_timer();
+                match base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        ctx.emit(BridgeEvent::MediaFetchSuccess {
+                            request_id,
+                            bytes,
+                            mime_type: mime,
+                        });
+                    }
+                    _ => {
+                        ctx.emit(BridgeEvent::MediaFetchFailed {
+                            request_id,
+                            reason: "WebView2 boş veya geçersiz medya verisi döndürdü".to_owned(),
+                        });
+                    }
                 }
-                _ => {
-                    state.borrow().emit(BridgeEvent::MediaFetchFailed {
-                        request_id,
-                        reason: "WebView2 boş veya geçersiz medya verisi döndürdü".to_owned(),
-                    });
-                }
-            },
+            }
             IncomingWebMessage::MediaErr { request_id, reason } => {
-                state.borrow().emit(BridgeEvent::MediaFetchFailed {
+                let mut ctx = state.borrow_mut();
+                ctx.suspend_sm.finish_media_fetch(now);
+                ctx.schedule_idle_suspend_timer();
+                ctx.emit(BridgeEvent::MediaFetchFailed {
                     request_id,
                     reason: scrub(&reason),
                 });
@@ -6290,6 +6952,7 @@ mod win_impl {
                 confirmed_unauth,
             } => {
                 let mut ctx = state.borrow_mut();
+                ctx.suspend_sm.note_activity(now);
                 if authenticated {
                     ctx.auth_guard.on_authenticated();
                     ctx.emit(BridgeEvent::StatusChanged(BridgeStatus::Authenticated));
@@ -6302,7 +6965,7 @@ mod win_impl {
                     let is_accounts_redirect = is_auth_or_consent_uri(&cur_uri);
                     let is_loading = ctx.active_load_target.is_some();
                     if ctx.auth_guard.should_emit_auth_required(
-                        std::time::Instant::now(),
+                        now,
                         is_accounts_redirect,
                         is_loading,
                         confirmed_unauth,
@@ -6314,6 +6977,7 @@ mod win_impl {
                         }
                     }
                 }
+                ctx.schedule_idle_suspend_timer();
             }
         }
     }
@@ -6580,5 +7244,113 @@ mod tests {
         assert!(GEMINI_BRIDGE_JS.contains("AUTH_LOSS_CONFIRM_MS = 2800"));
         assert!(GEMINI_BRIDGE_JS.contains("reportAuthState"));
         assert!(GEMINI_BRIDGE_JS.contains("clearUnauthConfirmTimer"));
+    }
+
+    #[test]
+    fn webview_browser_arguments_are_lean_safe_and_honor_gpu_toggle() {
+        let with_disable_gpu = build_webview_browser_arguments(true);
+        for required in [
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-sync",
+            "--mute-audio",
+            "--disable-default-apps",
+            "--disable-features=msWebOOUI,msPdfOOUI,Translate,OptimizationHints,MediaRouter",
+            "--renderer-process-limit=1",
+            "--disable-gpu",
+        ] {
+            assert!(
+                with_disable_gpu.contains(required),
+                "Eksik WebView2 bayrağı: {required}"
+            );
+        }
+        assert_eq!(
+            with_disable_gpu.matches("--disable-features=").count(),
+            1,
+            "Chromium yalnızca son --disable-features bayrağını okuduğu için tek birleşik bayrak olmalı"
+        );
+        assert!(
+            !with_disable_gpu.contains("--single-process"),
+            "--single-process kesinlikle yasak"
+        );
+        assert!(
+            !with_disable_gpu.contains("max-old-space-size"),
+            "Agresif V8 heap sınırı kesinlikle yasak"
+        );
+
+        let without_disable_gpu = build_webview_browser_arguments(false);
+        assert!(!without_disable_gpu.contains("--disable-gpu"));
+    }
+
+    #[test]
+    fn idle_suspend_state_machine_blocks_active_work_and_is_race_free() {
+        let t0 = std::time::Instant::now();
+        let mut sm = WebViewSuspendStateMachine::new(t0);
+
+        // 44. saniyede henüz askıya alınmamalı, 45. saniyede hazır olmalı
+        assert!(!sm.can_begin_suspend(t0 + std::time::Duration::from_secs(44)));
+        assert!(sm.can_begin_suspend(t0 + std::time::Duration::from_secs(45)));
+
+        // Giriş penceresi açıkken, yanıt akarken, sohbet yüklenirken, sayfalama/model/medya
+        // veya gezinti aktifken kesinlikle askıya alınmamalı
+        let t_idle = t0 + std::time::Duration::from_secs(60);
+        sm.set_auth_visible(true, t0);
+        assert!(!sm.can_begin_suspend(t_idle));
+        sm.set_auth_visible(false, t0);
+
+        sm.set_active_stream(true, t0);
+        assert!(!sm.can_begin_suspend(t_idle));
+        sm.set_active_stream(false, t0);
+
+        sm.set_active_load(true, t0);
+        assert!(!sm.can_begin_suspend(t_idle));
+        sm.set_active_load(false, t0);
+
+        sm.set_navigation_in_flight(true, t0);
+        assert!(!sm.can_begin_suspend(t_idle));
+        sm.set_navigation_in_flight(false, t0);
+
+        sm.begin_sidebar_op(t0 + std::time::Duration::from_secs(55));
+        assert!(!sm.can_begin_suspend(t_idle));
+        sm.finish_sidebar_op(t0);
+
+        sm.begin_model_op(t0 + std::time::Duration::from_secs(55));
+        assert!(!sm.can_begin_suspend(t_idle));
+        sm.finish_model_op(t0);
+
+        sm.begin_media_fetch(t0 + std::time::Duration::from_secs(55));
+        assert!(!sm.can_begin_suspend(t_idle));
+        sm.finish_media_fetch(t0);
+
+        // Tüm işler bittikten 45 sn sonra TrySuspend başlayabilir
+        let t_ready = t0 + std::time::Duration::from_secs(46);
+        assert!(sm.can_begin_suspend(t_ready));
+        let gen1 = sm.begin_suspend(t_ready);
+        assert_eq!(
+            sm.on_suspend_completed(gen1, true, t_ready + std::time::Duration::from_millis(20)),
+            SuspendCompletionAction::StaySuspended
+        );
+        assert_eq!(sm.lifecycle(), SuspendLifecycle::Suspended);
+        assert!(sm.remaining_cooldown_ms(t_ready + std::time::Duration::from_secs(10)).is_none());
+
+        // Askıdayken yeni komut gelince Resume gerektirir ve Active'e döner
+        let t_wake = t_ready + std::time::Duration::from_secs(5);
+        assert_eq!(sm.request_wake(t_wake), WakeDecision::NeedResumeNow);
+        assert_eq!(sm.lifecycle(), SuspendLifecycle::Active);
+
+        // Yarış durumu (race condition) testi: TrySuspend havadayken yeni komut gelirse
+        // kuyruğa alınmalı ve TrySuspend başarıyla dönerse hemen ResumeAndDrainQueued üretmeli
+        let t_s2 = t_wake + std::time::Duration::from_secs(50);
+        let gen2 = sm.begin_suspend(t_s2);
+        assert_eq!(
+            sm.request_wake(t_s2 + std::time::Duration::from_millis(5)),
+            WakeDecision::WaitForSuspendCompletion
+        );
+        assert_eq!(
+            sm.on_suspend_completed(gen2, true, t_s2 + std::time::Duration::from_millis(25)),
+            SuspendCompletionAction::ResumeAndDrainQueued
+        );
+        assert_eq!(sm.lifecycle(), SuspendLifecycle::Active);
     }
 }
