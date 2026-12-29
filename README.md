@@ -41,4 +41,17 @@ Instead of keeping a heavy browser session constantly chewing through RAM in the
 
 **Before — Browser / Heavy Wrapper:**
 
-<img width="9
+<img width="963" height="42" alt="Before - Browser RAM Usage" src="https://github.com/user-attachments/assets/8cb6d869-c758-4ac1-9062-531c1f73d1b2" />
+
+**After — GeminiInRust (Idle — Native Rust & `wgpu` + Suspended WebView2):**
+
+<img width="930" height="37" alt="After - GeminiInRust Idle RAM Usage" src="https://github.com/user-attachments/assets/47f37691-2c51-45c4-8e1c-2f76bee91e44" />
+
+---
+
+## ⚡ Key Features & Motion Physics ✨
+
+- **GPU-Accelerated `LumaVeil` Shaders (`src/ui/luma_veil.rs`):** Custom WGSL fragment shader rendering a vibrant 6-stop C² iridescent Gemini aurora across the composer halo, welcome glow, header ribbon, and thinking pill—with analytic anti-aliasing and zero-banding dithering.
+- **Strict 0 FPS `IdleSleep` + Auto-Suspend:** The moment animations settle and you stop interacting, the renderer halts completely (**0 FPS / ~0% GPU**) and the WebView2 bridge suspends after 45 seconds (**< 200 MB RAM**), waking instantaneously on input or incoming tokens.
+- **iMessage-Style Spring Physics (`BubbleSpringField`):** Damped harmonic oscillator physics on visible chat bubbles delivering tactile scroll inertia, smooth rebound, new-message overshoot ripples, and strict non-overlap guards.
+- **3-Stage Chat Choreography & Decelerating Auto-Scroll:** Smooth Welcome
