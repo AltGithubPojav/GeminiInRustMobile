@@ -270,6 +270,7 @@ pub enum TextKey {
 
     // --- Bildirimler (Toasts), Dosya Diyalogları & Hata Kurtarma ---
     OpenSettingsBtn,
+    UpdateNowBtn,
     DismissTooltip,
     ToastAuthRequired,
     ToastSignedOutCleaned,
@@ -467,6 +468,7 @@ pub const ALL_KEYS: &[TextKey] = &[
     TextKey::GpuWgpuHardware,
     TextKey::GpuProceduralMesh,
     TextKey::OpenSettingsBtn,
+    TextKey::UpdateNowBtn,
     TextKey::DismissTooltip,
     TextKey::ToastAuthRequired,
     TextKey::ToastSignedOutCleaned,
@@ -1347,6 +1349,11 @@ pub const fn t(lang: Lang, key: TextKey) -> &'static str {
             Lang::En => "Open Settings",
             Lang::Ru => "Открыть настройки",
         },
+        TextKey::UpdateNowBtn => match lang {
+            Lang::Tr => "Güncelleştir",
+            Lang::En => "Update",
+            Lang::Ru => "Обновить",
+        },
         TextKey::DismissTooltip => match lang {
             Lang::Tr => "Kapat",
             Lang::En => "Dismiss",
@@ -1795,6 +1802,14 @@ pub fn fmt_zoom_pct(lang: Lang, zoom: f32) -> String {
     match lang {
         Lang::Tr => format!("%{pct:.0}"),
         Lang::En | Lang::Ru => format!("{pct:.0}%"),
+    }
+}
+
+pub fn fmt_update_available(lang: Lang, version_tag: &str) -> String {
+    match lang {
+        Lang::Tr => format!("Yeni sürüm mevcut: {version_tag}"),
+        Lang::En => format!("New version available: {version_tag}"),
+        Lang::Ru => format!("Доступна новая версия: {version_tag}"),
     }
 }
 

@@ -7,6 +7,7 @@ use crate::backend::session::{
     is_valid_model_label, sanitize_live_models, AppDirectories, AppSettings, ChatColumnWidth,
     CookieVault, LiveModelOption, StreamRevealSpeed, SubscriptionTier, ThinkingLevel, UserProfile,
 };
+use crate::backend::updater::{spawn_cold_start_update_check, UpdateAvailable};
 use crate::backend::webview_bridge::{
     BridgeCommand, BridgeEvent, BridgeStatus, UploadAttachmentPayload, WebViewBridge,
 };
@@ -35,9 +36,9 @@ use crate::utils::i18n::{
     fmt_app_security_summary, fmt_cache_cleared, fmt_cache_history_summary, fmt_clear_error,
     fmt_folder_open_error, fmt_font_scale, fmt_location_line, fmt_model_selected,
     fmt_model_switch_failed, fmt_photos_added, fmt_plan_badge, fmt_purge_all_success,
-    fmt_save_error, fmt_thinking_level_selected, fmt_thinking_switch_failed, fmt_webview_offline,
-    fmt_webview_unavailable_prompt, hotkey_active_status, hotkey_conflict_message,
-    hotkey_reserved_message, t, Lang, LanguagePreference, TextKey,
+    fmt_save_error, fmt_thinking_level_selected, fmt_thinking_switch_failed, fmt_update_available,
+    fmt_webview_offline, fmt_webview_unavailable_prompt, hotkey_active_status,
+    hotkey_conflict_message, hotkey_reserved_message, t, Lang, LanguagePreference, TextKey,
 };
 use crate::utils::perf::{
     BubbleSpringField, ChatTransitionChoreography, DeceleratingAutoScroll, FrameActivity,
@@ -53,7 +54,7 @@ use crate::utils::tray::{
     WindowIconGuard,
 };
 use base64::Engine;
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
 use egui::{
     pos2, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Modifiers,
     Order, Pos2, Rect, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
@@ -183,13 +184,15 @@ pub struct GeminiDesktopApp {
     composer_last_typed_at: Option<Instant>,
     frame_governor: FrameGovernor,
 
-    // Modern sekmeli Ayarlar modalı, gizlilik koruması & bildirimler
+    // Modern sekmeli Ayarlar modalı, gizlilik koruması, cold-start güncelleme & bildirimler
     show_settings: bool,
     settings_tab: SettingsTab,
     capture_protection_applied: bool,
     confirm_purge_data: bool,
     cached_media_bytes: u64,
     toast: Option<ToastMessage>,
+    update_rx: Option<Receiver<UpdateAvailable>>,
+    available_update: Option<UpdateAvailable>,
     bg_tx: Sender<BackgroundUiResult>,
     bg_rx: Receiver<BackgroundUiResult>,
 }
@@ -277,6 +280,8 @@ impl GeminiDesktopApp {
 
         let active_model_name = settings.selected_model_name.clone();
         let cached_media_bytes = dirs.media_cache_bytes();
+        // Yalnızca ilk açılışta (cold start) tek seferlik sessiz GitHub sürüm kontrolü
+        let update_rx = spawn_cold_start_update_check(rt.handle(), cc.egui_ctx.clone());
         let (bg_tx, bg_rx) = unbounded();
 
         Self {
@@ -346,6 +351,8 @@ impl GeminiDesktopApp {
             confirm_purge_data: false,
             cached_media_bytes,
             toast: None,
+            update_rx,
+            available_update: None,
             bg_tx,
             bg_rx,
         }
@@ -1467,6 +1474,19 @@ impl GeminiDesktopApp {
                 }
             }
         }
+
+        if let Some(rx) = &self.update_rx {
+            match rx.try_recv() {
+                Ok(update) => {
+                    self.available_update = Some(update);
+                    self.update_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.update_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
     }
 
     fn handle_global_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
@@ -1545,7 +1565,12 @@ impl GeminiDesktopApp {
                         let title = self.chat.active_conversation().summary.title.clone();
                         self.header_title
                             .update_title(&title, self.settings.reduce_motion);
-                        let max_title_w = (ui.available_width() - 96.0).clamp(120.0, 520.0);
+                        let reserved_right = if self.available_update.is_some() {
+                            390.0
+                        } else {
+                            96.0
+                        };
+                        let max_title_w = (ui.available_width() - reserved_right).clamp(80.0, 520.0);
                         let (title_rect, _) = ui.allocate_exact_size(
                             Vec2::new(max_title_w, 24.0),
                             Sense::hover(),
@@ -1635,6 +1660,93 @@ impl GeminiDesktopApp {
                                         self.colors.on_surface_muted,
                                     ));
                                 });
+                        }
+
+                        if let Some(update) = self.available_update.clone() {
+                            let mut open_release_url: Option<String> = None;
+                            let mut dismiss_update = false;
+                            let pill_bg = match self.settings.theme {
+                                ThemeMode::Dark => self.colors.surface_container_high,
+                                ThemeMode::Light => self.colors.surface_container,
+                            };
+                            let pill_border = Color32::from_rgba_unmultiplied(
+                                self.colors.primary.r(),
+                                self.colors.primary.g(),
+                                self.colors.primary.b(),
+                                78,
+                            );
+                            Frame::new()
+                                .fill(pill_bg)
+                                .stroke(Stroke::new(1.0, pill_border))
+                                .corner_radius(CornerRadius::same(16))
+                                .inner_margin(Margin {
+                                    left: 11,
+                                    right: 5,
+                                    top: 4,
+                                    bottom: 4,
+                                })
+                                .show(ui, |ui| {
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+
+                                        // Statik vurgu noktası (0 FPS IdleSleep — animasyon/yanıp sönme yok)
+                                        let (dot_rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(7.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            dot_rect.center(),
+                                            3.5,
+                                            self.colors.primary,
+                                        );
+
+                                        ui.label(self.typo.text_medium(
+                                            TextRole::LabelSmall,
+                                            fmt_update_available(self.lang, &update.display_tag),
+                                            self.colors.on_surface,
+                                        ));
+
+                                        let update_btn = egui::Button::new(self.typo.text_bold(
+                                            TextRole::LabelSmall,
+                                            t(self.lang, TextKey::UpdateNowBtn),
+                                            self.colors.on_primary,
+                                        ))
+                                        .fill(self.colors.primary)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(12))
+                                        .min_size(Vec2::new(0.0, 24.0));
+                                        if ui
+                                            .add(update_btn)
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            open_release_url = Some(update.release_url.clone());
+                                        }
+
+                                        if icon_circle_button(
+                                            ui,
+                                            UiIcon::Close,
+                                            24.0,
+                                            self.colors.on_surface_muted,
+                                            self.colors.surface_container_highest,
+                                            None,
+                                            t(self.lang, TextKey::DismissTooltip),
+                                        )
+                                        .clicked()
+                                        {
+                                            dismiss_update = true;
+                                        }
+                                    });
+                                });
+
+                            if let Some(url) = open_release_url {
+                                if is_safe_external_url(&url) {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                }
+                            }
+                            if dismiss_update {
+                                self.available_update = None;
+                            }
                         }
                     });
                 });
