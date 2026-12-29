@@ -2,7 +2,7 @@
 
 <!-- İstersen az önce oluşturduğumuz Gemini In Rust banner'ını bu satırın altına sürükleyip bırakabilirsin -->
 
-# GeminiInRust
+# ✨ GeminiInRust 🦀
 
 **Ultra-lightweight, native Windows desktop client for Google Gemini — zero Electron bloat, custom `wgpu` shaders, and strict 0 FPS `IdleSleep`.**
 
@@ -20,13 +20,13 @@
 
 ---
 
-## Why GeminiInRust?
+## 🚀 Why GeminiInRust?
 
 Most desktop wrappers ship an entire Chromium instance just to render a chat box, chewing through hundreds of megabytes of RAM even while sitting idle. **GeminiInRust** pairs a native **Rust + `wgpu` GPU frontend** with a hidden, sandboxed **WebView2** bridge—giving you 144Hz+ fluid physics, instant startup, and **~0% GPU / 0 FPS** idle discipline without sacrificing real `gemini.google.com` compatibility.
 
 ---
 
-## Before & After (Resource Usage)
+## 📊 Before & After (Resource Usage)
 
 **Before — Browser / Heavy Wrapper:**
 
@@ -38,7 +38,7 @@ Most desktop wrappers ship an entire Chromium instance just to render a chat box
 
 ---
 
-## Key Features & Motion Physics
+## ⚡ Key Features & Motion Physics ✨
 
 - **GPU-Accelerated `LumaVeil` Shaders (`src/ui/luma_veil.rs`):** Custom WGSL fragment shader rendering a vibrant 6-stop C² iridescent Gemini aurora across the composer halo, welcome glow, header ribbon, and thinking pill—with analytic anti-aliasing and zero-banding dithering.
 - **Strict 0 FPS `IdleSleep`:** The moment animations settle and you stop interacting, the renderer halts completely (**0 FPS / ~0% GPU**), waking instantaneously on input or incoming tokens.
@@ -49,7 +49,7 @@ Most desktop wrappers ship an entire Chromium instance just to render a chat box
 
 ---
 
-## Architecture & Privacy
+## 🏗️ Architecture & Privacy 🛡️
 
 ### Hybrid Native UI + Headless WebView2
 - **Native GPU Frontend (`eframe` / `egui` + `wgpu`):** Renders Material Design 3 dark/light themes, crisp Windows typography, collapsible sidebar, streaming markdown/syntax-highlighted code blocks, and native Lightbox at up to 144Hz+.
@@ -68,7 +68,7 @@ All runtime data stays strictly contained under `%LOCALAPPDATA%\gemini-desktop\`
 
 ---
 
-## Installation
+## 📦 Installation
 
 1. Download the latest `GeminiInRust-v*.zip` from the [**Releases**](https://github.com/MICA-IR/GeminiInRust/releases/latest) page.
 2. Extract `gemini-desktop.exe` and `WebView2Loader.dll` into the same folder.
@@ -78,7 +78,7 @@ All runtime data stays strictly contained under `%LOCALAPPDATA%\gemini-desktop\`
 
 ---
 
-## Build from Source
+## 🛠️ Build from Source
 
 Requires the [Rust toolchain](https://rustup.rs/) on Windows 10/11 (with WebView2 Runtime, pre-installed on Windows 11).
 
