@@ -1,0 +1,20 @@
+name: GeminiLite
+options:
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  GeminiLite:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    scheme: {}
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Gemini Lite
+        UILaunchScreen: {}
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.geminilite
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
